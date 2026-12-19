@@ -1,0 +1,6 @@
+{
+  "name": "MicroHand — متتبع اليدين فائق الخفة",
+  "description": "نموذج تتبع يدين فائق الخفة يعمل بسرعة 60 إطارًا في الثانية وبذاكرة أقل من 2 ميجابايت دون أي مكتبات خارجية أو أوزان ذكاء اصطناعي ثقيلة، مناسب لأجهزة 2 جيجابايت رام.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
