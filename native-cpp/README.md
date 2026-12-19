@@ -1,30 +1,35 @@
 # MicroHand Pinch C++17 (Termux / Linux)
 
-نسخة **C++17 خالصة بدون أي مكتبات خارجية** (بدون OpenCV وبدون X11 وبدون CMake) لتتبع **السبابة (`#8`) والإبهام (`#4`)** فقط على أجهزة **2 جيجابايت رام** باستهلاك ~**108 KB** للذاكرة.
+نسخة **C++17 خالصة بدون أي مكتبات خارجية** (بدون OpenCV وبدون X11 وبدون CMake) لتتبع **السبابة (`#8`) والإبهام (`#4`)** فقط على أجهزة **2 جيجابايت رام** باستهلاك ~**105.6 KB** للذاكرة، مع **معاينة مرئية مدمجة** عبر المتصفح (`http://127.0.0.1:8090`) أو داخل طرفية Termux (`--ascii`).
 
-## التشغيل بأمر واحد في Termux
+## التثبيت والتحديث بأمر واحد في Termux
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/new22000111-ux/microhand-traking/main/native-cpp/install-termux.sh | MICROHAND_REPO=https://github.com/new22000111-ux/microhand-traking.git bash
 ```
 
-يثبّت السكريبت فقط **`clang` · `curl` · `git`**، ثم يترجم `src/main.cpp` مباشرة بأعلام `-O3 -std=c++17 -march=armv8-a+simd` خلال ثانية واحدة ويشغّل اختبار الأداء `--bench`.
+## 1. تجربة المعاينة المرئية فورًا (بدون كاميرا)
 
-## التشغيل بالكاميرا على أندرويد (بدون روت)
+```bash
+~/microhand-pinch/native-cpp/build/microhand_pinch --demo-web 8090
+```
 
-1. ثبّت `ffmpeg` في Termux (اختياري للبث المباشر):
+ثم افتح `http://127.0.0.1:8090` في متصفح هاتفك لرؤية التتبع الحي وزر **تثبيت النقطتين باللمس** و**رسم بالقرصة**.
+
+## 2. التشغيل المباشر بالكاميرا (IP Webcam + معاينة المتصفح)
+
+1. ثبّت `ffmpeg` في Termux (مرة واحدة):
    ```bash
    pkg install -y ffmpeg
    ```
-2. شغّل تطبيق **IP Webcam** وابدأ البث، ثم مرّر الإطارات الرمادية مباشرة للبرنامج:
+2. شغّل تطبيق **IP Webcam** واضغط **Start server**، ثم شغّل:
    ```bash
-   ffmpeg -loglevel quiet -i http://127.0.0.1:8080/video -vf "scale=240:180,hflip,format=gray" -f rawvideo - | ~/microhand-pinch/native-cpp/build/microhand_pinch --stdin-gray 240 180
+   ffmpeg -loglevel error -fflags nobuffer -flags low_delay -i http://127.0.0.1:8080/video -vf "scale=240:180,hflip,format=gray" -f rawvideo - | ~/microhand-pinch/native-cpp/build/microhand_pinch --stdin-gray 240 180 --web 8090
    ```
+3. افتح `http://127.0.0.1:8090` واضغط **تثبيت النقطتين باللمس** ثم المس طرف الإبهام ثم طرف السبابة لقفل التتبع عليهما بدقة (أو اضغط **تحديد بالحركة**).
 
-## اختياري: تفعيل OpenCV في Termux
-
-إذا أردت ربط OpenCV لاحقًا، فإن حزمة `opencv` في Termux توجد داخل مستودع **`x11-repo`** وليس المستودع الافتراضي:
+## 3. معاينة ASCII مباشرة داخل Termux
 
 ```bash
-pkg install -y x11-repo && pkg update -y && pkg install -y opencv
+ffmpeg -loglevel error -fflags nobuffer -flags low_delay -i http://127.0.0.1:8080/video -vf "scale=240:180,hflip,format=gray" -f rawvideo - | ~/microhand-pinch/native-cpp/build/microhand_pinch --stdin-gray 240 180 --ascii
 ```

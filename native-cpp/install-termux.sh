@@ -5,10 +5,15 @@ set -euo pipefail
 # Compiles in ~1 second using ONLY clang (no OpenCV, no x11-repo, no CMake needed).
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/new22000111-ux/microhand-traking/main/native-cpp/install-termux.sh | MICROHAND_REPO=https://github.com/new22000111-ux/microhand-traking.git bash
+# Pass optional args after `bash -s --`, e.g. `--demo-web 8090`
 
 REPO_URL="${MICROHAND_REPO:-}"
 INSTALL_DIR="${HOME}/microhand-pinch"
-SOURCE_ARG="${1:---bench}"
+if [ "$#" -gt 0 ]; then
+  RUN_ARGS=("$@")
+else
+  RUN_ARGS=(--bench)
+fi
 
 echo "=== MicroHand Pinch C++17 Installer (Zero-Dep Termux / Linux) ==="
 
@@ -59,17 +64,17 @@ case "$(uname -m)" in
 esac
 
 if [ -n "$ARCH_FLAG" ]; then
-  "${CXX}" -O3 -std=c++17 -DNDEBUG -fno-exceptions -ffast-math "${ARCH_FLAG}" \
+  "${CXX}" -O3 -std=c++17 -DNDEBUG -fno-exceptions -ffast-math -pthread "${ARCH_FLAG}" \
     "${SRC_DIR}/src/main.cpp" -o "${SRC_DIR}/build/microhand_pinch" -lm || \
-  "${CXX}" -O3 -std=c++17 -DNDEBUG -fno-exceptions -ffast-math \
+  "${CXX}" -O3 -std=c++17 -DNDEBUG -fno-exceptions -ffast-math -pthread \
     "${SRC_DIR}/src/main.cpp" -o "${SRC_DIR}/build/microhand_pinch" -lm
 else
-  "${CXX}" -O3 -std=c++17 -DNDEBUG -fno-exceptions -ffast-math \
+  "${CXX}" -O3 -std=c++17 -DNDEBUG -fno-exceptions -ffast-math -pthread \
     "${SRC_DIR}/src/main.cpp" -o "${SRC_DIR}/build/microhand_pinch" -lm
 fi
 
 echo ""
 echo "Build complete! Binary: ${SRC_DIR}/build/microhand_pinch"
-echo "Running: ${SRC_DIR}/build/microhand_pinch ${SOURCE_ARG}"
+echo "Running: ${SRC_DIR}/build/microhand_pinch ${RUN_ARGS[*]}"
 echo "-------------------------------------------------------------------"
-exec "${SRC_DIR}/build/microhand_pinch" ${SOURCE_ARG}
+exec "${SRC_DIR}/build/microhand_pinch" "${RUN_ARGS[@]}"

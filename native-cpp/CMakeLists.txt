@@ -7,8 +7,10 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # Zero external dependencies by default (builds cleanly on 2 GB RAM Termux without OpenCV)
 option(USE_OPENCV "Enable optional OpenCV camera/GUI backend (requires x11-repo + opencv on Termux)" OFF)
 
+find_package(Threads REQUIRED)
+
 add_executable(microhand_pinch src/main.cpp)
-target_link_libraries(microhand_pinch PRIVATE m)
+target_link_libraries(microhand_pinch PRIVATE m Threads::Threads)
 
 target_compile_options(microhand_pinch PRIVATE
   $<$<CONFIG:Release>:-O3 -DNDEBUG -fno-exceptions -ffast-math>
