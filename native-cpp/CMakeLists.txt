@@ -4,16 +4,12 @@ project(microhand_pinch LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-option(USE_TFLITE "Enable optional TensorFlow Lite XNNPACK hand landmark anchor" OFF)
-
-find_package(OpenCV REQUIRED COMPONENTS core imgproc video videoio highgui)
-find_package(Threads REQUIRED)
+# Zero external dependencies by default (builds cleanly on 2 GB RAM Termux without OpenCV)
+option(USE_OPENCV "Enable optional OpenCV camera/GUI backend (requires x11-repo + opencv on Termux)" OFF)
 
 add_executable(microhand_pinch src/main.cpp)
-target_include_directories(microhand_pinch PRIVATE ${OpenCV_INCLUDE_DIRS})
-target_link_libraries(microhand_pinch PRIVATE ${OpenCV_LIBS} Threads::Threads)
+target_link_libraries(microhand_pinch PRIVATE m)
 
-# Aggressive lightweight release flags (ARM64 NEON friendly)
 target_compile_options(microhand_pinch PRIVATE
   $<$<CONFIG:Release>:-O3 -DNDEBUG -fno-exceptions -ffast-math>
 )
@@ -22,12 +18,9 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
   target_compile_options(microhand_pinch PRIVATE -march=armv8-a+simd)
 endif()
 
-if(USE_TFLITE)
-  # Pass -DTFLITE_ROOT=/path/to/tflite when building with TFLite + XNNPACK
-  if(NOT DEFINED TFLITE_ROOT)
-    message(FATAL_ERROR "USE_TFLITE=ON requires -DTFLITE_ROOT=/path/to/tflite")
-  endif()
-  target_compile_definitions(microhand_pinch PRIVATE USE_TFLITE=1)
-  target_include_directories(microhand_pinch PRIVATE "${TFLITE_ROOT}/include")
-  target_link_libraries(microhand_pinch PRIVATE "${TFLITE_ROOT}/lib/libtensorflowlite_c.so")
+if(USE_OPENCV)
+  find_package(OpenCV REQUIRED COMPONENTS core imgproc videoio highgui)
+  target_compile_definitions(microhand_pinch PRIVATE USE_OPENCV=1)
+  target_include_directories(microhand_pinch PRIVATE ${OpenCV_INCLUDE_DIRS})
+  target_link_libraries(microhand_pinch PRIVATE ${OpenCV_LIBS})
 endif()

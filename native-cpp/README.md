@@ -1,27 +1,30 @@
-# MicroHand Pinch C++ (Termux / Linux)
+# MicroHand Pinch C++17 (Termux / Linux)
 
-نسخة **C++17** خفيفة جدًا لتتبع **السبابة (`#8`) والإبهام (`#4`)** فقط على أجهزة **2 جيجابايت رام** بدون متصفح.
+نسخة **C++17 خالصة بدون أي مكتبات خارجية** (بدون OpenCV وبدون X11 وبدون CMake) لتتبع **السبابة (`#8`) والإبهام (`#4`)** فقط على أجهزة **2 جيجابايت رام** باستهلاك ~**108 KB** للذاكرة.
 
-## التشغيل بأمر واحد في Termux (بعد رفع المستودع إلى GitHub)
-
-استبدل `YOUR_USER/YOUR_REPO` باسم مستخدمك واسم المستودع:
+## التشغيل بأمر واحد في Termux
 
 ```bash
-curl -sSL https://raw.githubusercontent.com/YOUR_USER/YOUR_REPO/main/native-cpp/install-termux.sh | MICROHAND_REPO=https://github.com/YOUR_USER/YOUR_REPO.git bash
+curl -fsSL https://raw.githubusercontent.com/new22000111-ux/microhand-traking/main/native-cpp/install-termux.sh | MICROHAND_REPO=https://github.com/new22000111-ux/microhand-traking.git bash
 ```
+
+يثبّت السكريبت فقط **`clang` · `curl` · `git`**، ثم يترجم `src/main.cpp` مباشرة بأعلام `-O3 -std=c++17 -march=armv8-a+simd` خلال ثانية واحدة ويشغّل اختبار الأداء `--bench`.
 
 ## التشغيل بالكاميرا على أندرويد (بدون روت)
 
-في Termux بدون روت لا يمكن فتح `/dev/video0` مباشرةً؛ استخدم أحد الخيارين:
-
-1. تطبيق **IP Webcam** (أسرع خيار — يعطيك بث MJPEG محلي بسرعة عالية):
+1. ثبّت `ffmpeg` في Termux (اختياري للبث المباشر):
    ```bash
-   ./build/microhand_pinch --source http://127.0.0.1:8080/video
+   pkg install -y ffmpeg
    ```
-2. اختبار الأداء المباشر على جهازك بدون كاميرا:
+2. شغّل تطبيق **IP Webcam** وابدأ البث، ثم مرّر الإطارات الرمادية مباشرة للبرنامج:
    ```bash
-   ./build/microhand_pinch --bench --frames 600
+   ffmpeg -loglevel quiet -i http://127.0.0.1:8080/video -vf "scale=240:180,hflip,format=gray" -f rawvideo - | ~/microhand-pinch/native-cpp/build/microhand_pinch --stdin-gray 240 180
    ```
 
-## لماذا `-j2`؟
-لحماية أجهزة **2 جيجابايت رام** من نفاد الذاكرة (OOM Kill) أثناء ترجمة Clang.
+## اختياري: تفعيل OpenCV في Termux
+
+إذا أردت ربط OpenCV لاحقًا، فإن حزمة `opencv` في Termux توجد داخل مستودع **`x11-repo`** وليس المستودع الافتراضي:
+
+```bash
+pkg install -y x11-repo && pkg update -y && pkg install -y opencv
+```

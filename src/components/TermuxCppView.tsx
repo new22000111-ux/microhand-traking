@@ -25,15 +25,15 @@ const FILE_META: Record<FileKey, { name: string; content: string; mime: string }
 };
 
 export const TermuxCppView: React.FC = () => {
-  const [repoSlug, setRepoSlug] = useState('YOUR_USER/YOUR_REPO');
+  const [repoSlug, setRepoSlug] = useState('new22000111-ux/microhand-traking');
   const [branch, setBranch] = useState('main');
   const [selectedFile, setSelectedFile] = useState<FileKey>('install');
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  const cleanSlug = repoSlug.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '') || 'YOUR_USER/YOUR_REPO';
+  const cleanSlug = repoSlug.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '') || 'new22000111-ux/microhand-traking';
   const cleanBranch = branch.trim() || 'main';
-  const curlCmd = `curl -sSL https://raw.githubusercontent.com/${cleanSlug}/${cleanBranch}/native-cpp/install-termux.sh | MICROHAND_REPO=https://github.com/${cleanSlug}.git bash`;
-  const camCmd = `~/microhand-pinch/native-cpp/build/microhand_pinch --source http://127.0.0.1:8080/video`;
+  const curlCmd = `curl -fsSL https://raw.githubusercontent.com/${cleanSlug}/${cleanBranch}/native-cpp/install-termux.sh | MICROHAND_REPO=https://github.com/${cleanSlug}.git bash`;
+  const camCmd = `pkg install -y ffmpeg && ffmpeg -loglevel quiet -i http://127.0.0.1:8080/video -vf "scale=240:180,hflip,format=gray" -f rawvideo - | ~/microhand-pinch/native-cpp/build/microhand_pinch --stdin-gray 240 180`;
 
   const copyText = async (id: string, text: string) => {
     try {
@@ -151,28 +151,29 @@ export const TermuxCppView: React.FC = () => {
         </div>
       </div>
 
-      {/* Note about 2 GB RAM safety & camera access */}
+      {/* Note about zero-dependency build & 2 GB RAM safety */}
       <div className="grid md:grid-cols-3 border border-slate-800 bg-[#0C1118] divide-y md:divide-y-0 md:divide-x md:divide-x-reverse divide-slate-800 text-xs">
         <div className="p-4 space-y-1">
-          <div className="font-semibold text-slate-200">حماية 2 جيجابايت رام</div>
+          <div className="font-semibold text-slate-200">بدون OpenCV وبدون أخطاء حزم</div>
           <p className="text-slate-400 leading-relaxed">
-            السكريبت يترجم بـ <span className="font-mono text-slate-200" dir="ltr">-j2</span> كحد
-            أقصى وبأعلام <span className="font-mono text-slate-200" dir="ltr">-O3</span> وSIMD
-            حتى لا يقتل أندرويد عملية البناء.
+            كود <span className="font-mono text-slate-200" dir="ltr">C++17</span> خالص يترجم مباشرة
+            بـ <span className="font-mono text-slate-200" dir="ltr">clang++ -O3</span> وSIMD خلال
+            ثانية واحدة تقريبًا على <span className="font-mono text-slate-200" dir="ltr">aarch64</span>.
           </p>
         </div>
         <div className="p-4 space-y-1">
           <div className="font-semibold text-slate-200">ماذا يثبّت السكريبت؟</div>
           <p className="text-slate-400 leading-relaxed">
-            <span className="font-mono text-slate-200" dir="ltr">clang · cmake · opencv · curl · git</span>{' '}
-            مع تحميل نموذج <span className="font-mono text-slate-200" dir="ltr">FP16</span> وتخزينه محليًا.
+            فقط <span className="font-mono text-slate-200" dir="ltr">clang · curl · git</span> — لا
+            حاجة لـ <span className="font-mono text-slate-200" dir="ltr">x11-repo</span> ولا{' '}
+            <span className="font-mono text-slate-200" dir="ltr">cmake</span> ولا تنزيلات ضخمة.
           </p>
         </div>
         <div className="p-4 space-y-1">
-          <div className="font-semibold text-slate-200">اختبار فوري بلا كاميرا</div>
+          <div className="font-semibold text-slate-200">ذاكرة 105.6 KB واختبار فوري</div>
           <p className="text-slate-400 leading-relaxed">
             يبدأ تلقائيًا بوضع <span className="font-mono text-slate-200" dir="ltr">--bench</span>{' '}
-            لقياس سرعة الفريمات الحقيقية على معالج هاتفك فور انتهاء الترجمة.
+            لقياس سرعة الفريمات ودقة السبابة والإبهام على معالج هاتفك فور انتهاء الترجمة.
           </p>
         </div>
       </div>

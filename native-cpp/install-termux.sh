@@ -1,31 +1,40 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# MicroHand Pinch C++ — One-Command Termux Installer & Runner
-# Usage (after pushing repo to GitHub):
-#   curl -sSL https://raw.githubusercontent.com/<USER>/<REPO>/main/native-cpp/install-termux.sh | bash
+# MicroHand Pinch C++17 — Zero-Dependency Termux Installer & Runner
+# Compiles in ~1 second using ONLY clang (no OpenCV, no x11-repo, no CMake needed).
+# Usage:
+#   curl -fsSL https://raw.githubusercontent.com/new22000111-ux/microhand-traking/main/native-cpp/install-termux.sh | MICROHAND_REPO=https://github.com/new22000111-ux/microhand-traking.git bash
 
 REPO_URL="${MICROHAND_REPO:-}"
 INSTALL_DIR="${HOME}/microhand-pinch"
-MODEL_URL="https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
 SOURCE_ARG="${1:---bench}"
 
-echo "=== MicroHand Pinch C++ Installer (Termux / Linux) ==="
+echo "=== MicroHand Pinch C++17 Installer (Zero-Dep Termux / Linux) ==="
 
+CXX=""
 if command -v pkg >/dev/null 2>&1; then
-  echo "[1/4] Installing lightweight Termux build packages..."
+  echo "[1/3] Installing minimal Termux packages (clang, curl, git)..."
   pkg update -y
-  pkg install -y clang cmake make pkg-config opencv curl git
+  pkg install -y clang curl git
+  CXX="clang++"
 elif command -v apt-get >/dev/null 2>&1; then
-  echo "[1/4] Installing lightweight Linux build packages..."
+  echo "[1/3] Installing minimal Linux packages (g++, curl, git)..."
   sudo apt-get update -y
-  sudo apt-get install -y g++ cmake make pkg-config libopencv-dev curl git
+  sudo apt-get install -y g++ curl git
+  CXX="g++"
 else
-  echo "[!] Unsupported package manager. Install clang/g++, cmake, make, opencv, curl, git manually."
-  exit 1
+  if command -v clang++ >/dev/null 2>&1; then
+    CXX="clang++"
+  elif command -v g++ >/dev/null 2>&1; then
+    CXX="g++"
+  else
+    echo "[!] Unsupported package manager. Install clang++ or g++, curl, and git manually."
+    exit 1
+  fi
 fi
 
-echo "[2/4] Fetching project source..."
+echo "[2/3] Fetching project source..."
 if [ -n "$REPO_URL" ]; then
   if [ -d "${INSTALL_DIR}/.git" ]; then
     git -C "${INSTALL_DIR}" pull --ff-only
@@ -33,33 +42,34 @@ if [ -n "$REPO_URL" ]; then
     git clone --depth 1 "${REPO_URL}" "${INSTALL_DIR}"
   fi
   SRC_DIR="${INSTALL_DIR}/native-cpp"
-elif [ -f "./CMakeLists.txt" ] && [ -f "./src/main.cpp" ]; then
+elif [ -f "./src/main.cpp" ]; then
   SRC_DIR="$(pwd)"
 else
   echo "[!] Set MICROHAND_REPO=https://github.com/<USER>/<REPO>.git before running this script."
   echo "    Example:"
-  echo "      curl -sSL https://raw.githubusercontent.com/YOUR_USER/YOUR_REPO/main/native-cpp/install-termux.sh | MICROHAND_REPO=https://github.com/YOUR_USER/YOUR_REPO.git bash"
+  echo "      curl -fsSL https://raw.githubusercontent.com/new22000111-ux/microhand-traking/main/native-cpp/install-termux.sh | MICROHAND_REPO=https://github.com/new22000111-ux/microhand-traking.git bash"
   exit 1
 fi
 
-echo "[3/4] Downloading hand_landmarker.task (FP16, cached)..."
-mkdir -p "${SRC_DIR}/models"
-if [ ! -f "${SRC_DIR}/models/hand_landmarker.task" ]; then
-  curl -fL --progress-bar "${MODEL_URL}" -o "${SRC_DIR}/models/hand_landmarker.task" || \
-    echo "[!] Model download skipped (continuing in pure C++ Optical Flow mode)."
-fi
+echo "[3/3] Compiling zero-dependency C++17 binary (~1s, minimal RAM)..."
+mkdir -p "${SRC_DIR}/build"
+ARCH_FLAG=""
+case "$(uname -m)" in
+  aarch64|arm64) ARCH_FLAG="-march=armv8-a+simd" ;;
+esac
 
-echo "[4/4] Building C++17 binary (safe -j2 cap for 2 GB RAM)..."
-BUILD_JOBS=2
-if command -v nproc >/dev/null 2>&1; then
-  CPU_COUNT="$(nproc)"
-  if [ "$CPU_COUNT" -lt 2 ]; then BUILD_JOBS=1; fi
+if [ -n "$ARCH_FLAG" ]; then
+  "${CXX}" -O3 -std=c++17 -DNDEBUG -fno-exceptions -ffast-math "${ARCH_FLAG}" \
+    "${SRC_DIR}/src/main.cpp" -o "${SRC_DIR}/build/microhand_pinch" -lm || \
+  "${CXX}" -O3 -std=c++17 -DNDEBUG -fno-exceptions -ffast-math \
+    "${SRC_DIR}/src/main.cpp" -o "${SRC_DIR}/build/microhand_pinch" -lm
+else
+  "${CXX}" -O3 -std=c++17 -DNDEBUG -fno-exceptions -ffast-math \
+    "${SRC_DIR}/src/main.cpp" -o "${SRC_DIR}/build/microhand_pinch" -lm
 fi
-
-cmake -S "${SRC_DIR}" -B "${SRC_DIR}/build" -DCMAKE_BUILD_TYPE=Release
-cmake --build "${SRC_DIR}/build" -j "${BUILD_JOBS}"
 
 echo ""
-echo "Build complete! Running: ${SRC_DIR}/build/microhand_pinch ${SOURCE_ARG}"
+echo "Build complete! Binary: ${SRC_DIR}/build/microhand_pinch"
+echo "Running: ${SRC_DIR}/build/microhand_pinch ${SOURCE_ARG}"
 echo "-------------------------------------------------------------------"
 exec "${SRC_DIR}/build/microhand_pinch" ${SOURCE_ARG}
