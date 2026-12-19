@@ -1,10 +1,12 @@
-export type TrackingMode = 'hybrid' | 'flow_only';
+export type TrackingMode = 'ai_only' | 'hybrid' | 'flow_only';
 
 export type SyncCadence = 'aggressive' | 'balanced' | 'ultra_eco';
 
 export type DelegateChoice = 'auto' | 'GPU' | 'CPU';
 
 export type CameraResPreset = 'low' | 'medium';
+
+export type CameraRotation = 0 | 90 | 180 | 270;
 
 export interface CadenceSpec {
   id: SyncCadence;
@@ -22,7 +24,7 @@ export const SYNC_CADENCES: Record<SyncCadence, CadenceSpec> = {
   },
   balanced: {
     id: 'balanced',
-    label: 'متوازن ذكي (موصى به)',
+    label: 'متوازن ذكي',
     cooldownMs: 110,
     hint: 'ثبات عالٍ و60fps حقيقية',
   },
@@ -47,12 +49,12 @@ export const CAMERA_RES_PRESETS: Record<CameraResPreset, CameraResSpec> = {
 };
 
 export interface Point2D {
-  x: number; // normalized 0..1 (mirrored display space)
+  x: number; // normalized 0..1 (display space)
   y: number; // normalized 0..1
 }
 
 export interface RoiBox {
-  x: number; // normalized 0..1 (mirrored display space)
+  x: number; // normalized 0..1 (display space)
   y: number;
   w: number;
   h: number;
@@ -104,15 +106,21 @@ export interface PinchSettings {
   showRoiBox: boolean;
   showPinchDraw: boolean;
   minConfidence: number; // 0.3..0.85
+  facingMode: 'user' | 'environment';
+  mirror: boolean;
+  rotation: CameraRotation;
 }
 
 export const DEFAULT_PINCH_SETTINGS: PinchSettings = {
-  trackingMode: 'hybrid',
+  trackingMode: 'ai_only',
   cadence: 'balanced',
-  smoothing: 0.45,
+  smoothing: 0.35,
   pinchThreshold: 0.46,
   useRoiCrop: true,
-  showRoiBox: true,
+  showRoiBox: false,
   showPinchDraw: true,
   minConfidence: 0.45,
+  facingMode: 'user',
+  mirror: true,
+  rotation: 0,
 };

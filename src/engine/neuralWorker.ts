@@ -32,6 +32,7 @@ type InferMsg = {
   roiY: number;
   roiW: number;
   roiH: number;
+  unmirror?: boolean;
 };
 
 type ConfigMsg = {
@@ -146,11 +147,13 @@ self.onmessage = async (event: MessageEvent<WorkerInMsg>) => {
 
       if (res.landmarks && res.landmarks.length > 0) {
         const lms = res.landmarks[0];
-        // Prune 21 landmarks down to ONLY 4 target points & map ROI back to mirrored display space
+        const shouldFlipX = msg.unmirror ?? true;
+        // Prune 21 landmarks down to ONLY 4 target points & map ROI back to display space
         const coords = new Float32Array(8);
         for (let i = 0; i < 4; i++) {
           const lm = lms[PRUNED_INDICES[i]];
-          coords[i * 2] = Math.max(0, Math.min(1, roiX + (1 - lm.x) * roiW));
+          const lx = shouldFlipX ? 1 - lm.x : lm.x;
+          coords[i * 2] = Math.max(0, Math.min(1, roiX + lx * roiW));
           coords[i * 2 + 1] = Math.max(0, Math.min(1, roiY + lm.y * roiH));
         }
         const score = res.handedness?.[0]?.[0]?.score ?? 0.9;

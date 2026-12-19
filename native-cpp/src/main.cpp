@@ -4,23 +4,19 @@
 // Default build requires NO OpenCV, NO X11, and NO CMake — compiles in ~1s with clang++.
 //
 // Features:
-//   - Pre-allocated 2-level grayscale pyramid (240x180 fine + 120x90 coarse)
-//   - Zero-copy pointer swap per frame (zero heap allocations in hot loop)
-//   - 2-level pyramidal Lucas-Kanade sparse optical flow on 4 points:
-//     [0: ThumbTip #4, 1: IndexTip #8, 2: ThumbBase #2, 3: IndexBase #5]
-//   - Forward-Backward consistency check (rejects drift & occlusion)
-//   - 1-Euro Filter smoothing (stable at rest, snappy on fast motion)
-//   - Built-in POSIX HTTP live viewer (--web [PORT], zero external deps) with
-//     tap-to-anchor, motion-based re-seed, live pinch % & pinch-to-draw canvas
-//   - Optional ANSI terminal preview (--ascii) right inside Termux
-//   - Built-in live demo viewer (--demo-web [PORT]) to test immediately without a camera
+//   - Full RGB24 color live viewer (--stdin-rgb W H --web 8090)
+//   - Stale-frame pipe draining (ioctl FIONREAD) to eliminate multi-second ffmpeg/stdin lag
+//   - Mirror & 0/90/180/270 rotation buttons directly inside the browser viewer
+//   - Pre-allocated 2-level grayscale pyramid (240x180 fine + 120x90 coarse) for optical flow
+//   - Forward-Backward consistency check + 1-Euro Filter smoothing
+//   - Tap-to-anchor, motion-based re-seed, live pinch % & pinch-to-draw canvas
+//   - Optional ANSI terminal preview (--ascii) and camera-free demo (--demo-web 8090)
 //
 // Usage:
 //   ./microhand_pinch --bench [--frames 600]
 //   ./microhand_pinch --demo-web 8090
-//   ffmpeg -loglevel error -fflags nobuffer -flags low_delay -i http://127.0.0.1:8080/video
-//     -vf "scale=240:180,hflip,format=gray" -f rawvideo - | ./microhand_pinch --stdin-gray 240 180 --web 8090
-//   ... | ./microhand_pinch --stdin-gray 240 180 --ascii
+//   ffmpeg -loglevel error -fflags nobuffer -flags low_delay -probesize 32768 -analyzeduration 0 -i http://127.0.0.1:8080/video
+//     -vf "scale=240:180,format=rgb24" -f rawvideo - | ./microhand_pinch --stdin-rgb 240 180 --web 8090
 
 #include <algorithm>
 #include <array>
@@ -39,6 +35,7 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -55,7 +52,7 @@ constexpr float kTwoPi = 6.283185307179586f;
 constexpr int kWorkW = 240;
 constexpr int kWorkH = 180;
 constexpr int kPointCount = 4; // 0: ThumbTip(#4), 1: IndexTip(#8), 2: ThumbBase(#2), 3: IndexBase(#5)
-constexpr uint32_t kFrameMagic = 0x4D485031u; // "MHP1"
+constexpr uint32_t kFrameMagic = 0x4D485032u; // "MHP2" (supports gray or RGB24 via flag bit 3)
 constexpr size_t kFrameHeaderBytes = 60;
 
 struct Vec2 {
@@ -90,7 +87,8 @@ public:
         prev0_(static_cast<size_t>(fineW * fineH), 0),
         curr0_(static_cast<size_t>(fineW * fineH), 0),
         prev1_(static_cast<size_t>((fineW >> 1) * (fineH >> 1)), 0),
-        curr1_(static_cast<size_t>((fineW >> 1) * (fineH >> 1)), 0) {}
+        curr1_(static_cast<size_t>((fineW >> 1) * (fineH >> 1)), 0),
+        rgb0_(static_cast<size_t>(fineW * fineH * 3), 0) {}
 
   size_t bufferBytes() const {
     return prev0_.size() + curr0_.size() + prev1_.size() + curr1_.size() +
@@ -99,6 +97,7 @@ public:
   }
 
   const uint8_t* currentGray() const { return curr0_.data(); }
+  const uint8_t* currentRgb() const { return rgb0_.data(); }
 
   void reset() {
     hasPrev_ = false;
@@ -129,7 +128,6 @@ public:
   }
 
   void anchorFromTips(float tx, float ty, float ix, float iy) {
-    // Derive stable thumb/index knuckle bases geometrically below the two tips
     const float cx = (tx + ix) * 0.5f;
     const float cy = (ty + iy) * 0.5f;
     const float span = std::clamp(std::hypot(tx - ix, ty - iy), 0.08f, 0.35f);
@@ -146,7 +144,6 @@ public:
     anchorFromTips(0.42f, 0.52f, 0.58f, 0.40f);
   }
 
-  // Computes motion centroid from |curr - prev| to snap the caliper onto a moving hand
   bool seedFromMotion() {
     if (!hasPrev_) return false;
     double sumW = 0.0;
@@ -171,7 +168,6 @@ public:
     return true;
   }
 
-  // Zero-copy swap + 2x2 box downsample for coarse pyramid level
   void ingestGray(const uint8_t* gray, int srcW, int srcH, bool mirror = false) {
     prev0_.swap(curr0_);
     prev1_.swap(curr1_);
@@ -195,7 +191,40 @@ public:
     hasPrev_ = true;
   }
 
-  // Direct write access for synthetic benchmark / demo (avoids extra memcpy)
+  void ingestRgb(const uint8_t* rgb, int srcW, int srcH, bool mirror = false) {
+    prev0_.swap(curr0_);
+    prev1_.swap(curr1_);
+
+    if (srcW == w0 && srcH == h0 && !mirror) {
+      std::memcpy(rgb0_.data(), rgb, static_cast<size_t>(w0 * h0 * 3));
+      const size_t n = static_cast<size_t>(w0 * h0);
+      for (size_t i = 0, j = 0; i < n; ++i, j += 3) {
+        curr0_[i] = static_cast<uint8_t>((77 * rgb[j] + 150 * rgb[j + 1] + 29 * rgb[j + 2]) >> 8);
+      }
+    } else {
+      for (int y = 0; y < h0; ++y) {
+        const int sy = (y * srcH) / h0;
+        const uint8_t* srcRow = rgb + sy * srcW * 3;
+        uint8_t* dstGray = curr0_.data() + y * w0;
+        uint8_t* dstRgb = rgb0_.data() + y * w0 * 3;
+        for (int x = 0; x < w0; ++x) {
+          const int mx = mirror ? (w0 - 1 - x) : x;
+          const int sx = (mx * srcW) / w0;
+          const uint8_t r = srcRow[sx * 3 + 0];
+          const uint8_t g = srcRow[sx * 3 + 1];
+          const uint8_t b = srcRow[sx * 3 + 2];
+          dstRgb[x * 3 + 0] = r;
+          dstRgb[x * 3 + 1] = g;
+          dstRgb[x * 3 + 2] = b;
+          dstGray[x] = static_cast<uint8_t>((77 * r + 150 * g + 29 * b) >> 8);
+        }
+      }
+    }
+
+    buildCoarsePyramid();
+    hasPrev_ = true;
+  }
+
   uint8_t* beginNextFrame() {
     prev0_.swap(curr0_);
     prev1_.swap(curr1_);
@@ -223,7 +252,6 @@ public:
       const float px0 = rawX[i] * static_cast<float>(w0);
       const float py0 = rawY[i] * static_cast<float>(h0);
 
-      // Coarse pyramid guess (level 1, half resolution)
       Vec2 c1{};
       const bool ok1 = lkTrackLevel(
           prev1_.data(), curr1_.data(), w1, h1,
@@ -231,13 +259,11 @@ public:
       const float initDx = ok1 ? (c1.x * 2.f - px0) : 0.f;
       const float initDy = ok1 ? (c1.y * 2.f - py0) : 0.f;
 
-      // Fine forward pass (level 0)
       Vec2 nextPt{};
       const bool okFwd = lkTrackLevel(
           prev0_.data(), curr0_.data(), w0, h0,
           px0, py0, initDx, initDy, 5, 4, nextPt);
 
-      // Fine backward consistency verification pass
       float fbErr = 99.f;
       if (okFwd) {
         Vec2 backPt{};
@@ -258,7 +284,6 @@ public:
         ++healthyCount;
       }
 
-      // 1-Euro Filter smoothing
       const float tx = rawX[i];
       const float ty = rawY[i];
       if (!filterInit_) {
@@ -298,6 +323,7 @@ private:
   std::vector<uint8_t> curr0_;
   std::vector<uint8_t> prev1_;
   std::vector<uint8_t> curr1_;
+  std::vector<uint8_t> rgb0_;
   std::array<float, kPointCount> dX_{};
   std::array<float, kPointCount> dY_{};
   bool hasPrev_ = false;
@@ -408,13 +434,12 @@ private:
   }
 };
 
-// Shared snapshot between tracker hot loop and lightweight HTTP preview thread
 struct SharedState {
   std::mutex mu;
-  std::vector<uint8_t> packet = std::vector<uint8_t>(kFrameHeaderBytes + kWorkW * kWorkH, 0);
+  std::vector<uint8_t> packet = std::vector<uint8_t>(kFrameHeaderBytes + kWorkW * kWorkH * 3, 0);
+  size_t packetSize = kFrameHeaderBytes + kWorkW * kWorkH;
   std::atomic<bool> running{true};
 
-  // Pending user commands from the browser viewer
   std::atomic<int> pendingCmd{0}; // 0=none, 1=center, 2=motion-seed, 3=custom anchor
   std::atomic<float> anchorTx{0.42f};
   std::atomic<float> anchorTy{0.52f};
@@ -429,8 +454,11 @@ void publishFrame(
     float fps,
     float procMs,
     const FlowResult& res,
-    bool pinching) {
+    bool pinching,
+    bool isRgb) {
   std::lock_guard<std::mutex> lock(state.mu);
+  const size_t payloadBytes = static_cast<size_t>(tracker.w0 * tracker.h0) * (isRgb ? 3u : 1u);
+  state.packetSize = kFrameHeaderBytes + payloadBytes;
   uint8_t* p = state.packet.data();
   const uint32_t magic = kFrameMagic;
   const uint16_t w = static_cast<uint16_t>(tracker.w0);
@@ -445,6 +473,7 @@ void publishFrame(
   if (res.healthy) flags |= 1u;
   if (pinching) flags |= 2u;
   if (tracker.initialized) flags |= 4u;
+  if (isRgb) flags |= 8u;
 
   std::memcpy(p + 0, &magic, 4);
   std::memcpy(p + 4, &w, 2);
@@ -455,7 +484,7 @@ void publishFrame(
   std::memcpy(p + 48, &procMs, 4);
   std::memcpy(p + 52, &res.maxFbError, 4);
   std::memcpy(p + 56, &flags, 4);
-  std::memcpy(p + kFrameHeaderBytes, tracker.currentGray(), static_cast<size_t>(tracker.w0 * tracker.h0));
+  std::memcpy(p + kFrameHeaderBytes, isRgb ? tracker.currentRgb() : tracker.currentGray(), payloadBytes);
 }
 
 void applyPendingCommand(SharedState& state, SparsePinchFlowTracker& tracker) {
@@ -475,13 +504,29 @@ void applyPendingCommand(SharedState& state, SparsePinchFlowTracker& tracker) {
   }
 }
 
-// Compact offline Arabic RTL live HTML/Canvas viewer served directly from C++17
+// Drain stale queued frames from stdin pipe so video never lags seconds behind
+bool readLatestFrame(uint8_t* dst, size_t frameBytes) {
+  if (std::fread(dst, 1, frameBytes, stdin) != frameBytes) {
+    return false;
+  }
+  int avail = 0;
+  if (::ioctl(STDIN_FILENO, FIONREAD, &avail) == 0 && avail >= static_cast<int>(frameBytes)) {
+    const int skipFrames = std::min(8, avail / static_cast<int>(frameBytes));
+    for (int i = 0; i < skipFrames; ++i) {
+      if (std::fread(dst, 1, frameBytes, stdin) != frameBytes) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 const char kViewerHtml[] = R"HTML(<!doctype html>
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>MicroHand Pinch C++17 — معاينة مباشرة</title>
+<title>MicroHand Pinch C++17 — معاينة ملونة</title>
 <style>
   *{box-sizing:border-box;margin:0;padding:0}
   body{background:#080B10;color:#E2E8F0;font-family:system-ui,-apple-system,sans-serif;min-height:100vh;display:flex;flex-direction:column;align-items:center;padding:12px;gap:10px}
@@ -490,7 +535,6 @@ const char kViewerHtml[] = R"HTML(<!doctype html>
   .sub{font-size:11px;color:#94A3B8;font-family:monospace}
   .stage{position:relative;width:100%;max-width:560px;aspect-ratio:4/3;background:#0C1118;border:1px solid #1E293B;overflow:hidden;touch-action:none}
   canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
-  #vid{image-rendering:auto}
   .metrics{width:100%;max-width:560px;display:grid;grid-template-columns:repeat(4,1fr);border:1px solid #1E293B;background:#0C1118}
   .m{padding:8px 6px;text-align:center;border-left:1px solid #1E293B}
   .m:last-child{border-left:0}
@@ -498,7 +542,7 @@ const char kViewerHtml[] = R"HTML(<!doctype html>
   .v{font-size:14px;font-weight:700;font-family:monospace;direction:ltr;margin-top:2px;color:#E2E8F0}
   .v.cyan{color:#22D3EE}.v.amber{color:#FBBF24}.v.green{color:#4ADE80}
   .bar{width:100%;max-width:560px;display:flex;flex-wrap:wrap;gap:6px}
-  button{flex:1;min-width:110px;padding:9px 10px;font-size:12px;font-weight:600;border:1px solid #334155;background:#0F172A;color:#E2E8F0;cursor:pointer}
+  button{flex:1;min-width:96px;padding:9px 8px;font-size:12px;font-weight:600;border:1px solid #334155;background:#0F172A;color:#E2E8F0;cursor:pointer}
   button.primary{background:#06B6D4;border-color:#06B6D4;color:#020617}
   button.active{border-color:#F59E0B;color:#FCD34D;background:#1E1B0E}
   .hint{width:100%;max-width:560px;font-size:11px;color:#94A3B8;line-height:1.6;text-align:center}
@@ -506,7 +550,7 @@ const char kViewerHtml[] = R"HTML(<!doctype html>
 </head>
 <body>
 <header>
-  <h1>MicroHand Pinch C++17</h1>
+  <h1>MicroHand C++17 (ملوّن · بدون تأخير)</h1>
   <span class="sub" id="status">جارٍ الاتصال...</span>
 </header>
 <div class="stage" id="stage">
@@ -516,54 +560,76 @@ const char kViewerHtml[] = R"HTML(<!doctype html>
 </div>
 <div class="metrics">
   <div class="m"><div class="k">FPS</div><div class="v cyan" id="fps">0</div></div>
-  <div class="m"><div class="k">زمن الإطار</div><div class="v" id="ms">0.0ms</div></div>
+  <div class="m"><div class="k">زمن المعالجة</div><div class="v" id="ms">0.0ms</div></div>
   <div class="m"><div class="k">القرصة</div><div class="v" id="pinch">0%</div></div>
   <div class="m"><div class="k">الحالة</div><div class="v green" id="ok">--</div></div>
 </div>
 <div class="bar">
-  <button id="btnPick" class="primary">تثبيت النقطتين باللمس</button>
+  <button id="btnPick" class="primary">تثبيت النقطتين</button>
+  <button id="btnRot">تدوير 0°</button>
+  <button id="btnMirror" class="active">مرآة</button>
   <button id="btnMotion">تحديد بالحركة</button>
-  <button id="btnCenter">وسط الإطار</button>
-  <button id="btnDraw">رسم بالقرصة</button>
+  <button id="btnDraw">رسم</button>
   <button id="btnClear">مسح</button>
 </div>
-<div class="hint" id="hint">اضغط «تثبيت النقطتين باللمس» ثم المس طرف الإبهام ثم طرف السبابة مباشرة على الصورة لقفل التتبع عليهما بدقة.</div>
+<div class="hint" id="hint">استخدم زري «تدوير» و«مرآة» لتعديل اتجاه الكاميرا فورًا. لتتبع يدوي دقيق المس زر «تثبيت النقطتين» ثم طرف الإبهام ثم طرف السبابة.</div>
 <script>
+const srcC = document.createElement('canvas'); srcC.width = 240; srcC.height = 180;
+const sctx = srcC.getContext('2d');
+const img = sctx.createImageData(240, 180);
+
 const vid = document.getElementById('vid'), vctx = vid.getContext('2d');
 const ink = document.getElementById('ink'), ictx = ink.getContext('2d');
 const ovl = document.getElementById('ovl'), octx = ovl.getContext('2d');
-const img = vctx.createImageData(240, 180);
 const fpsEl = document.getElementById('fps'), msEl = document.getElementById('ms');
 const pinchEl = document.getElementById('pinch'), okEl = document.getElementById('ok');
 const statusEl = document.getElementById('status'), hintEl = document.getElementById('hint');
 const btnPick = document.getElementById('btnPick'), btnDraw = document.getElementById('btnDraw');
+const btnRot = document.getElementById('btnRot'), btnMirror = document.getElementById('btnMirror');
 
 let picking = 0, pickThumb = null, drawMode = false, lastInk = null;
-function setHint(t){ hintEl.textContent = t; }
+let rotDeg = 0, mirror = true;
+
+function rawToDisp(rx, ry){
+  let x = rx - 0.5, y = ry - 0.5;
+  const rad = rotDeg * Math.PI / 180, c = Math.cos(rad), s = Math.sin(rad);
+  let dx = x * c - y * s, dy = x * s + y * c;
+  if (mirror) dx = -dx;
+  return [dx + 0.5, dy + 0.5];
+}
+function dispToRaw(dx0, dy0){
+  let x = dx0 - 0.5, y = dy0 - 0.5;
+  if (mirror) x = -x;
+  const rad = -rotDeg * Math.PI / 180, c = Math.cos(rad), s = Math.sin(rad);
+  return [
+    Math.max(0.02, Math.min(0.98, x * c - y * s + 0.5)),
+    Math.max(0.02, Math.min(0.98, x * s + y * c + 0.5))
+  ];
+}
+
+btnRot.onclick = () => { rotDeg = (rotDeg + 90) % 360; btnRot.textContent = 'تدوير ' + rotDeg + '°'; };
+btnMirror.onclick = () => { mirror = !mirror; btnMirror.classList.toggle('active', mirror); };
 btnPick.onclick = () => {
   picking = 1; pickThumb = null; btnPick.classList.add('active');
-  setHint('الخطوة 1/2: المس طرف الإبهام (Thumb #4) على الصورة.');
+  hintEl.textContent = 'الخطوة 1/2: المس طرف الإبهام (#4) على الصورة.';
 };
 document.getElementById('btnMotion').onclick = () => fetch('/motion-seed',{method:'POST'});
-document.getElementById('btnCenter').onclick = () => fetch('/center',{method:'POST'});
-btnDraw.onclick = () => {
-  drawMode = !drawMode; lastInk = null;
-  btnDraw.classList.toggle('active', drawMode);
-};
+btnDraw.onclick = () => { drawMode = !drawMode; lastInk = null; btnDraw.classList.toggle('active', drawMode); };
 document.getElementById('btnClear').onclick = () => ictx.clearRect(0,0,ink.width,ink.height);
 
 ovl.addEventListener('pointerdown', (e) => {
   if (!picking) return;
   const r = ovl.getBoundingClientRect();
-  const x = Math.max(0.02, Math.min(0.98, (e.clientX - r.left) / r.width));
-  const y = Math.max(0.02, Math.min(0.98, (e.clientY - r.top) / r.height));
+  const dx = Math.max(0.02, Math.min(0.98, (e.clientX - r.left) / r.width));
+  const dy = Math.max(0.02, Math.min(0.98, (e.clientY - r.top) / r.height));
+  const [rx, ry] = dispToRaw(dx, dy);
   if (picking === 1) {
-    pickThumb = [x, y]; picking = 2;
-    setHint('الخطوة 2/2: المس الآن طرف السبابة (Index #8).');
+    pickThumb = [rx, ry]; picking = 2;
+    hintEl.textContent = 'الخطوة 2/2: المس طرف السبابة (#8) على الصورة.';
   } else {
     picking = 0; btnPick.classList.remove('active');
-    fetch(`/anchor?tx=${pickThumb[0].toFixed(3)}&ty=${pickThumb[1].toFixed(3)}&ix=${x.toFixed(3)}&iy=${y.toFixed(3)}`, {method:'POST'});
-    setHint('تم تثبيت التتبع على الإبهام والسبابة.');
+    fetch(`/anchor?tx=${pickThumb[0].toFixed(3)}&ty=${pickThumb[1].toFixed(3)}&ix=${rx.toFixed(3)}&iy=${ry.toFixed(3)}`, {method:'POST'});
+    hintEl.textContent = 'تم تثبيت النقطتين بنجاح.';
     pickThumb = null;
   }
 });
@@ -573,86 +639,96 @@ async function loop() {
     const res = await fetch('/frame.bin', {cache:'no-store'});
     if (res.ok) {
       const buf = await res.arrayBuffer();
-      if (buf.byteLength === 60 + 240*180) {
+      if (buf.byteLength >= 60) {
         const dv = new DataView(buf);
-        if (dv.getUint32(0, true) === 0x4D485031) {
-          const tx = dv.getFloat32(8, true), ty = dv.getFloat32(12, true);
-          const ix = dv.getFloat32(16, true), iy = dv.getFloat32(20, true);
-          const tbX = dv.getFloat32(24, true), tbY = dv.getFloat32(28, true);
-          const ibX = dv.getFloat32(32, true), ibY = dv.getFloat32(36, true);
-          const ratio = dv.getFloat32(40, true);
-          const fps = dv.getFloat32(44, true);
-          const ms = dv.getFloat32(48, true);
+        if (dv.getUint32(0, true) === 0x4D485032) {
+          const w = dv.getUint16(4, true), h = dv.getUint16(6, true);
           const flags = dv.getUint32(56, true);
           const healthy = (flags & 1) !== 0;
           const pinching = (flags & 2) !== 0;
-
-          const px = new Uint8Array(buf, 60, 240*180);
-          const d = img.data;
-          for (let i = 0, j = 0; i < px.length; i++, j += 4) {
-            const g = px[i]; d[j]=g; d[j+1]=g; d[j+2]=g; d[j+3]=255;
-          }
-          vctx.putImageData(img, 0, 0);
-
-          const W = ovl.width, H = ovl.height;
-          octx.clearRect(0, 0, W, H);
-          const tpx = tx*W, tpy = ty*H, ipx = ix*W, ipy = iy*H;
-
-          // Faint base anchors
-          octx.strokeStyle = 'rgba(148,163,184,0.35)'; octx.lineWidth = 1.5;
-          octx.beginPath();
-          octx.moveTo(tbX*W, tbY*H); octx.lineTo(tpx, tpy);
-          octx.moveTo(ibX*W, ibY*H); octx.lineTo(ipx, ipy);
-          octx.stroke();
-
-          // Pinch caliper line
-          octx.strokeStyle = pinching ? '#4ADE80' : '#94A3B8';
-          octx.lineWidth = pinching ? 3.5 : 2;
-          octx.beginPath(); octx.moveTo(tpx, tpy); octx.lineTo(ipx, ipy); octx.stroke();
-
-          // Thumb (#4) amber reticle
-          octx.strokeStyle = '#FBBF24'; octx.lineWidth = 2.5;
-          octx.beginPath(); octx.arc(tpx, tpy, 10, 0, Math.PI*2); octx.stroke();
-          octx.fillStyle = '#FBBF24'; octx.font = 'bold 11px monospace';
-          octx.fillText('#4', tpx+13, tpy+4);
-
-          // Index (#8) cyan reticle
-          octx.strokeStyle = '#22D3EE'; octx.lineWidth = 2.5;
-          octx.beginPath(); octx.arc(ipx, ipy, 10, 0, Math.PI*2); octx.stroke();
-          octx.fillStyle = '#22D3EE';
-          octx.fillText('#8', ipx+13, ipy+4);
-
-          if (pickThumb) {
-            octx.strokeStyle = '#FBBF24'; octx.setLineDash([4,4]);
-            octx.beginPath(); octx.arc(pickThumb[0]*W, pickThumb[1]*H, 14, 0, Math.PI*2); octx.stroke();
-            octx.setLineDash([]);
-          }
-
-          if (drawMode && pinching) {
-            const mx = (tpx + ipx) * 0.5, my = (tpy + ipy) * 0.5;
-            if (lastInk) {
-              ictx.strokeStyle = '#22D3EE'; ictx.lineWidth = 4; ictx.lineCap = 'round';
-              ictx.beginPath(); ictx.moveTo(lastInk[0], lastInk[1]); ictx.lineTo(mx, my); ictx.stroke();
+          const isRgb = (flags & 8) !== 0;
+          const expected = 60 + w * h * (isRgb ? 3 : 1);
+          if (buf.byteLength === expected) {
+            const px = new Uint8Array(buf, 60, w * h * (isRgb ? 3 : 1));
+            const d = img.data;
+            if (isRgb) {
+              for (let i = 0, j = 0; i < px.length; i += 3, j += 4) {
+                d[j]=px[i]; d[j+1]=px[i+1]; d[j+2]=px[i+2]; d[j+3]=255;
+              }
+            } else {
+              for (let i = 0, j = 0; i < px.length; i++, j += 4) {
+                const g = px[i]; d[j]=g; d[j+1]=g; d[j+2]=g; d[j+3]=255;
+              }
             }
-            lastInk = [mx, my];
-          } else {
-            lastInk = null;
-          }
+            sctx.putImageData(img, 0, 0);
 
-          fpsEl.textContent = fps.toFixed(1);
-          msEl.textContent = ms.toFixed(2) + 'ms';
-          pinchEl.textContent = Math.min(100, Math.round(ratio*100)) + '%';
-          pinchEl.className = 'v ' + (pinching ? 'green' : '');
-          okEl.textContent = pinching ? 'PINCH' : (healthy ? 'OK' : 'LOW');
-          okEl.className = 'v ' + (pinching ? 'green' : (healthy ? 'cyan' : 'amber'));
-          statusEl.textContent = 'LIVE 240x180';
+            vctx.save();
+            vctx.setTransform(1,0,0,1,0,0);
+            vctx.clearRect(0,0,vid.width,vid.height);
+            vctx.translate(vid.width/2, vid.height/2);
+            if (mirror) vctx.scale(-1, 1);
+            const rotated = rotDeg === 90 || rotDeg === 270;
+            vctx.scale(vid.width / (rotated ? h : w), vid.height / (rotated ? w : h));
+            vctx.rotate(rotDeg * Math.PI / 180);
+            vctx.drawImage(srcC, -w/2, -h/2, w, h);
+            vctx.restore();
+
+            const [tx, ty] = rawToDisp(dv.getFloat32(8, true), dv.getFloat32(12, true));
+            const [ix, iy] = rawToDisp(dv.getFloat32(16, true), dv.getFloat32(20, true));
+            const [tbX, tbY] = rawToDisp(dv.getFloat32(24, true), dv.getFloat32(28, true));
+            const [ibX, ibY] = rawToDisp(dv.getFloat32(32, true), dv.getFloat32(36, true));
+            const ratio = dv.getFloat32(40, true);
+            const fps = dv.getFloat32(44, true);
+            const ms = dv.getFloat32(48, true);
+
+            const W = ovl.width, H = ovl.height;
+            octx.clearRect(0, 0, W, H);
+            const tpx = tx*W, tpy = ty*H, ipx = ix*W, ipy = iy*H;
+
+            octx.strokeStyle = 'rgba(148,163,184,0.4)'; octx.lineWidth = 1.5;
+            octx.beginPath();
+            octx.moveTo(tbX*W, tbY*H); octx.lineTo(tpx, tpy);
+            octx.moveTo(ibX*W, ibY*H); octx.lineTo(ipx, ipy);
+            octx.stroke();
+
+            octx.strokeStyle = pinching ? '#4ADE80' : '#94A3B8';
+            octx.lineWidth = pinching ? 3.5 : 2;
+            octx.beginPath(); octx.moveTo(tpx, tpy); octx.lineTo(ipx, ipy); octx.stroke();
+
+            octx.strokeStyle = '#FBBF24'; octx.lineWidth = 2.5;
+            octx.beginPath(); octx.arc(tpx, tpy, 10, 0, Math.PI*2); octx.stroke();
+            octx.fillStyle = '#FBBF24'; octx.font = 'bold 11px monospace';
+            octx.fillText('#4', tpx+13, tpy+4);
+
+            octx.strokeStyle = '#22D3EE'; octx.lineWidth = 2.5;
+            octx.beginPath(); octx.arc(ipx, ipy, 10, 0, Math.PI*2); octx.stroke();
+            octx.fillStyle = '#22D3EE';
+            octx.fillText('#8', ipx+13, ipy+4);
+
+            if (drawMode && pinching) {
+              const mx = (tpx + ipx) * 0.5, my = (tpy + ipy) * 0.5;
+              if (lastInk) {
+                ictx.strokeStyle = '#22D3EE'; ictx.lineWidth = 4; ictx.lineCap = 'round';
+                ictx.beginPath(); ictx.moveTo(lastInk[0], lastInk[1]); ictx.lineTo(mx, my); ictx.stroke();
+              }
+              lastInk = [mx, my];
+            } else { lastInk = null; }
+
+            fpsEl.textContent = fps.toFixed(1);
+            msEl.textContent = ms.toFixed(2) + 'ms';
+            pinchEl.textContent = Math.min(100, Math.round(ratio*100)) + '%';
+            pinchEl.className = 'v ' + (pinching ? 'green' : '');
+            okEl.textContent = pinching ? 'PINCH' : (healthy ? 'OK' : 'LOW');
+            okEl.className = 'v ' + (pinching ? 'green' : (healthy ? 'cyan' : 'amber'));
+            statusEl.textContent = (isRgb ? 'RGB ' : 'GRAY ') + w + 'x' + h;
+          }
         }
       }
     }
   } catch (_) {
     statusEl.textContent = 'إعادة اتصال...';
   }
-  setTimeout(() => requestAnimationFrame(loop), 16);
+  setTimeout(() => requestAnimationFrame(loop), 0);
 }
 loop();
 </script>
@@ -720,7 +796,7 @@ void runHttpServer(SharedState& state, int port) {
   }
 
   std::vector<uint8_t> scratch;
-  scratch.reserve(kFrameHeaderBytes + kWorkW * kWorkH);
+  scratch.reserve(kFrameHeaderBytes + kWorkW * kWorkH * 3);
 
   while (state.running.load()) {
     fd_set rfds;
@@ -744,11 +820,13 @@ void runHttpServer(SharedState& state, int port) {
       if (path == "/" || path.rfind("/index.html", 0) == 0) {
         sendHttpResponse(clientFd, "200 OK", "text/html; charset=utf-8", kViewerHtml, sizeof(kViewerHtml) - 1);
       } else if (path.rfind("/frame.bin", 0) == 0) {
+        size_t sz = 0;
         {
           std::lock_guard<std::mutex> lock(state.mu);
-          scratch = state.packet;
+          sz = state.packetSize;
+          scratch.assign(state.packet.begin(), state.packet.begin() + static_cast<std::ptrdiff_t>(sz));
         }
-        sendHttpResponse(clientFd, "200 OK", "application/octet-stream", scratch.data(), scratch.size());
+        sendHttpResponse(clientFd, "200 OK", "application/octet-stream", scratch.data(), sz);
       } else if (path.rfind("/center", 0) == 0) {
         state.pendingCmd.store(1);
         sendHttpResponse(clientFd, "200 OK", "text/plain", "ok", 2);
@@ -825,6 +903,7 @@ struct Config {
   bool bench = true;
   bool demoWeb = false;
   bool stdinGray = false;
+  bool stdinRgb = false;
   bool webEnabled = false;
   bool ascii = false;
   bool mirror = false;
@@ -833,11 +912,6 @@ struct Config {
   int stdinH = kWorkH;
   int benchFrames = 600;
   float pinchThreshold = 0.46f;
-#ifdef USE_OPENCV
-  bool opencvSource = false;
-  bool headless = true;
-  std::string source = "0";
-#endif
 };
 
 void printHelp() {
@@ -845,10 +919,10 @@ void printHelp() {
       "MicroHand Pinch C++17 (Zero-Dependency Thumb #4 + Index #8 Tracker)\n"
       "Usage:\n"
       "  ./microhand_pinch --bench [--frames 600]\n"
-      "  ./microhand_pinch --demo-web [8090]   (live browser demo without a camera)\n"
-      "  ffmpeg -loglevel error -fflags nobuffer -flags low_delay -i http://127.0.0.1:8080/video \\\n"
-      "    -vf \"scale=240:180,hflip,format=gray\" -f rawvideo - | \\\n"
-      "    ./microhand_pinch --stdin-gray 240 180 [--web 8090] [--ascii]\n");
+      "  ./microhand_pinch --demo-web [8090]\n"
+      "  ffmpeg -loglevel error -fflags nobuffer -flags low_delay -probesize 32768 -analyzeduration 0 \\\n"
+      "    -i http://127.0.0.1:8080/video -vf \"scale=240:180,format=rgb24\" -f rawvideo - | \\\n"
+      "    ./microhand_pinch --stdin-rgb 240 180 --web 8090\n");
 }
 
 Config parseArgs(int argc, char** argv) {
@@ -858,6 +932,7 @@ Config parseArgs(int argc, char** argv) {
     if (arg == "--bench") {
       cfg.bench = true;
       cfg.stdinGray = false;
+      cfg.stdinRgb = false;
       cfg.demoWeb = false;
     } else if (arg == "--demo-web") {
       cfg.bench = false;
@@ -879,18 +954,18 @@ Config parseArgs(int argc, char** argv) {
       cfg.bench = false;
       cfg.demoWeb = false;
       cfg.stdinGray = true;
+      cfg.stdinRgb = false;
+      cfg.stdinW = std::clamp(std::atoi(argv[++i]), 64, 1920);
+      cfg.stdinH = std::clamp(std::atoi(argv[++i]), 48, 1080);
+    } else if (arg == "--stdin-rgb" && i + 2 < argc) {
+      cfg.bench = false;
+      cfg.demoWeb = false;
+      cfg.stdinRgb = true;
+      cfg.stdinGray = false;
       cfg.stdinW = std::clamp(std::atoi(argv[++i]), 64, 1920);
       cfg.stdinH = std::clamp(std::atoi(argv[++i]), 48, 1080);
     } else if (arg == "--mirror") {
       cfg.mirror = true;
-#ifdef USE_OPENCV
-    } else if (arg == "--source" && i + 1 < argc) {
-      cfg.bench = false;
-      cfg.opencvSource = true;
-      cfg.source = argv[++i];
-    } else if (arg == "--gui") {
-      cfg.headless = false;
-#endif
     } else if (arg == "--help" || arg == "-h") {
       printHelp();
       std::exit(0);
@@ -941,11 +1016,10 @@ int runBenchmark(int totalFrames, float pinchThreshold) {
   std::printf("Tracker RAM    : %.1f KB (zero external deps, zero heap alloc per frame)\n",
               static_cast<double>(tracker.bufferBytes()) / 1024.0);
 
-  // Realistic non-occluding thumb/index trajectories that repeatedly pinch & open
   auto poseAt = [](float phase, float& tx, float& ty, float& ix, float& iy) {
     const float swayX = std::sin(phase * 0.45f) * 14.f;
     const float swayY = std::cos(phase * 0.35f) * 8.f;
-    const float pinch = (std::sin(phase) * 0.5f + 0.5f); // 0 = open, 1 = pinched close
+    const float pinch = (std::sin(phase) * 0.5f + 0.5f);
     tx = 88.f + swayX + pinch * 18.f;
     ty = 104.f + swayY - pinch * 10.f;
     ix = 152.f + swayX - pinch * 20.f;
@@ -1057,7 +1131,7 @@ int runDemoWeb(int port, float pinchThreshold, bool ascii) {
     const float pinchRatio = tracker.computePinchRatio();
     const bool pinching = pinchRatio < pinchThreshold;
 
-    publishFrame(state, tracker, pinchRatio, fps, static_cast<float>(procMs), res, pinching);
+    publishFrame(state, tracker, pinchRatio, fps, static_cast<float>(procMs), res, pinching, false);
 
     ++frames;
     const auto now = std::chrono::steady_clock::now();
@@ -1091,8 +1165,9 @@ int runDemoWeb(int port, float pinchThreshold, bool ascii) {
   return 0;
 }
 
-int runStdinGray(const Config& cfg) {
-  const size_t frameBytes = static_cast<size_t>(cfg.stdinW * cfg.stdinH);
+int runStdinStream(const Config& cfg) {
+  const bool isRgb = cfg.stdinRgb;
+  const size_t frameBytes = static_cast<size_t>(cfg.stdinW * cfg.stdinH) * (isRgb ? 3u : 1u);
   std::vector<uint8_t> raw(frameBytes);
   SparsePinchFlowTracker tracker(kWorkW, kWorkH);
   tracker.autoSeedDefault();
@@ -1101,11 +1176,11 @@ int runStdinGray(const Config& cfg) {
   std::thread httpThread;
   if (cfg.webEnabled) {
     httpThread = std::thread([&] { runHttpServer(state, cfg.webPort); });
-    std::printf("Live viewer ready: http://127.0.0.1:%d\n", cfg.webPort);
+    std::printf("Live color viewer ready: http://127.0.0.1:%d\n", cfg.webPort);
   }
 
-  std::printf("Reading raw 8-bit grayscale %dx%d frames from stdin... Press Ctrl+C to stop.\n",
-              cfg.stdinW, cfg.stdinH);
+  std::printf("Reading raw %s %dx%d frames from stdin (stale-frame drain enabled)...\n",
+              isRgb ? "RGB24" : "GRAY", cfg.stdinW, cfg.stdinH);
   std::fflush(stdout);
 
   auto prevTs = std::chrono::steady_clock::now();
@@ -1113,7 +1188,7 @@ int runStdinGray(const Config& cfg) {
   int frames = 0;
   float fps = 0.f;
 
-  while (std::fread(raw.data(), 1, frameBytes, stdin) == frameBytes) {
+  while (readLatestFrame(raw.data(), frameBytes)) {
     const auto now = std::chrono::steady_clock::now();
     const float dt = std::chrono::duration<float>(now - prevTs).count();
     prevTs = now;
@@ -1121,7 +1196,11 @@ int runStdinGray(const Config& cfg) {
     if (cfg.webEnabled) applyPendingCommand(state, tracker);
 
     const auto t0 = std::chrono::steady_clock::now();
-    tracker.ingestGray(raw.data(), cfg.stdinW, cfg.stdinH, cfg.mirror);
+    if (isRgb) {
+      tracker.ingestRgb(raw.data(), cfg.stdinW, cfg.stdinH, cfg.mirror);
+    } else {
+      tracker.ingestGray(raw.data(), cfg.stdinW, cfg.stdinH, cfg.mirror);
+    }
     const FlowResult res = tracker.step(dt);
     const double procMs =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1130,7 +1209,7 @@ int runStdinGray(const Config& cfg) {
     const bool pinching = pinchRatio < cfg.pinchThreshold;
 
     if (cfg.webEnabled) {
-      publishFrame(state, tracker, pinchRatio, fps, static_cast<float>(procMs), res, pinching);
+      publishFrame(state, tracker, pinchRatio, fps, static_cast<float>(procMs), res, pinching, isRgb);
     }
 
     ++frames;
@@ -1161,73 +1240,6 @@ int runStdinGray(const Config& cfg) {
   return 0;
 }
 
-#ifdef USE_OPENCV
-int runOpenCvSource(const Config& cfg) {
-  cv::VideoCapture cap;
-  const bool isNumeric = !cfg.source.empty() &&
-                         std::all_of(cfg.source.begin(), cfg.source.end(), ::isdigit);
-  if (isNumeric) cap.open(std::stoi(cfg.source));
-  else cap.open(cfg.source);
-
-  if (!cap.isOpened()) {
-    std::fprintf(stderr, "[!] Could not open OpenCV source '%s'.\n", cfg.source.c_str());
-    return 1;
-  }
-
-  SparsePinchFlowTracker tracker(kWorkW, kWorkH);
-  tracker.autoSeedDefault();
-  cv::Mat raw, small, gray;
-  auto prevTs = std::chrono::steady_clock::now();
-  auto printTs = prevTs;
-  int frames = 0;
-
-  while (cap.read(raw) && !raw.empty()) {
-    const auto now = std::chrono::steady_clock::now();
-    const float dt = std::chrono::duration<float>(now - prevTs).count();
-    prevTs = now;
-
-    cv::flip(raw, raw, 1);
-    cv::resize(raw, small, cv::Size(kWorkW, kWorkH), 0, 0, cv::INTER_AREA);
-    cv::cvtColor(small, gray, cv::COLOR_BGR2GRAY);
-
-    const auto t0 = std::chrono::steady_clock::now();
-    tracker.ingestGray(gray.data, gray.cols, gray.rows, false);
-    tracker.step(dt);
-    const double procMs =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-
-    const float pinchRatio = tracker.computePinchRatio();
-    const bool pinching = pinchRatio < cfg.pinchThreshold;
-    ++frames;
-
-    const double printElapsed = std::chrono::duration<double>(now - printTs).count();
-    if (printElapsed >= 0.25) {
-      const float fps = static_cast<float>(frames / printElapsed);
-      frames = 0;
-      printTs = now;
-      std::printf("\rFPS:%5.1f | %4.2f ms | pinch:%3.0f%% %s  ",
-                  fps, procMs, std::min(100.f, pinchRatio * 100.f),
-                  pinching ? "[PINCH]" : "       ");
-      std::fflush(stdout);
-    }
-
-    if (!cfg.headless) {
-      const cv::Point tPt(static_cast<int>(tracker.outX[0] * raw.cols),
-                          static_cast<int>(tracker.outY[0] * raw.rows));
-      const cv::Point iPt(static_cast<int>(tracker.outX[1] * raw.cols),
-                          static_cast<int>(tracker.outY[1] * raw.rows));
-      cv::line(raw, tPt, iPt, pinching ? cv::Scalar(120, 220, 80) : cv::Scalar(160, 160, 160), 2);
-      cv::circle(raw, tPt, 8, cv::Scalar(0, 180, 255), 2);
-      cv::circle(raw, iPt, 8, cv::Scalar(255, 220, 0), 2);
-      cv::imshow("MicroHand Pinch C++", raw);
-      if (cv::waitKey(1) == 'q') break;
-    }
-  }
-  std::printf("\nStopped.\n");
-  return 0;
-}
-#endif
-
 } // namespace
 
 int main(int argc, char** argv) {
@@ -1237,13 +1249,8 @@ int main(int argc, char** argv) {
   if (cfg.demoWeb) {
     return runDemoWeb(cfg.webPort, cfg.pinchThreshold, cfg.ascii);
   }
-  if (cfg.stdinGray) {
-    return runStdinGray(cfg);
+  if (cfg.stdinGray || cfg.stdinRgb) {
+    return runStdinStream(cfg);
   }
-#ifdef USE_OPENCV
-  if (cfg.opencvSource) {
-    return runOpenCvSource(cfg);
-  }
-#endif
   return runBenchmark(cfg.benchFrames, cfg.pinchThreshold);
 }

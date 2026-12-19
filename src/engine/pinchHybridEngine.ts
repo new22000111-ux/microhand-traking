@@ -1,23 +1,27 @@
 /**
- * PinchHybridEngine — 60 FPS Thumb & Index Tracker for Low-End (2 GB RAM) Devices
+ * PinchHybridEngine — Low-Latency Thumb & Index Tracker
  *
- * Combines 4 real edge-AI lightening techniques:
- * 1. Output pruning: strictly tracks 4 points [thumbTip(4), indexTip(8), thumbBase(2), indexBase(5)].
- * 2. Single-hand specialization (numHands: 1) with FP16 quantized weights (~50% lighter than FP32).
- * 3. Dynamic tight ROI cropping (192x192 padded square around active hand, saving 70–88% pixels).
- * 4. Off-main-thread Web Worker neural anchor + 60 FPS 2-level pyramidal Lucas-Kanade optical flow
- *    (<0.4 ms/frame, ~92 KB TypedArrays) with automatic safe main-thread fallback if Worker WASM fails.
+ * Modes:
+ * - ai_only (default): 100% pure MediaPipe HandLandmarker (float16, single hand, 4 pruned points,
+ *   off-thread Web Worker, zero optical flow drift!) smoothed with a crisp 1-Euro Filter.
+ * - hybrid: AI anchor + 60 FPS pyramidal Lucas-Kanade optical flow between AI frames.
+ * - flow_only: 0% AI optical flow with manual 2-tap placement.
+ *
+ * Uses a single oriented intermediate canvas so mirror + 0/90/180/270 rotation
+ * stay 100% consistent across display, AI crop, optical flow, and pinch-to-draw.
  */
 
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
 import { SparsePinchFlowTracker } from './opticalFlowTracker';
 import {
   SYNC_CADENCES,
+  type CameraRotation,
   type DelegateChoice,
   type HybridTelemetry,
   type PinchSettings,
   type PinchState,
   type RoiBox,
+  type TrackingMode,
 } from './types';
 
 const MODEL_URL =
@@ -26,9 +30,10 @@ const LOCAL_WASM_DIR = '/mp-wasm';
 const FALLBACK_WASM_DIR = 'https://www.gstatic.com/mediapipe/tasks-vision/1.5.0';
 
 const PRUNED_INDICES = [4, 8, 2, 5] as const;
-const CROP_SIZE = 192; // compact square neural tensor (matches internal detector footprint)
+const CROP_SIZE = 192;
 const FLOW_W = 240;
 const FLOW_H = 180;
+const TWO_PI = Math.PI * 2;
 
 export class PinchHybridEngine {
   public readonly flow: SparsePinchFlowTracker;
@@ -39,11 +44,23 @@ export class PinchHybridEngine {
   public runnerMode: 'Worker' | 'Main' | '—' = '—';
   public delegateActive: 'GPU' | 'CPU' | '—' = '—';
 
-  // Tiny reusable offscreen canvases (zero per-frame canvas creation)
+  // Reusable offscreen canvases (zero per-frame allocations)
+  private orientedCanvas: HTMLCanvasElement;
+  private orientedCtx: CanvasRenderingContext2D | null;
   private flowCanvas: HTMLCanvasElement;
   private flowCtx: CanvasRenderingContext2D | null;
   private cropCanvas: HTMLCanvasElement;
   private cropCtx: CanvasRenderingContext2D | null;
+
+  // Pure AI 1-Euro Filter (4 pruned points, zero optical flow drift!)
+  private aiRawX = new Float32Array(4);
+  private aiRawY = new Float32Array(4);
+  private aiOutX = new Float32Array(4);
+  private aiOutY = new Float32Array(4);
+  private aiDx = new Float32Array(4);
+  private aiDy = new Float32Array(4);
+  private aiHasLock = false;
+  private aiFilterInit = false;
 
   // Async neural sync state
   private aiBusy = false;
@@ -64,8 +81,8 @@ export class PinchHybridEngine {
   private flowHealthy = false;
   private needsHardSnap = true;
   private lastMinConf = 0.45;
+  private lastMode: TrackingMode = 'ai_only';
 
-  // Public reusable state object (zero GC churn)
   public state: PinchState = {
     active: false,
     source: 'none',
@@ -83,6 +100,11 @@ export class PinchHybridEngine {
 
   constructor() {
     this.flow = new SparsePinchFlowTracker(FLOW_W, FLOW_H);
+
+    this.orientedCanvas = document.createElement('canvas');
+    this.orientedCanvas.width = 320;
+    this.orientedCanvas.height = 240;
+    this.orientedCtx = this.orientedCanvas.getContext('2d');
 
     this.flowCanvas = document.createElement('canvas');
     this.flowCanvas.width = FLOW_W;
@@ -103,7 +125,6 @@ export class PinchHybridEngine {
     this.dispose();
     this.lastMinConf = minConfidence;
 
-    // 1. Try off-main-thread Web Worker first (keeps UI & optical flow locked at 60 FPS!)
     const canTryWorker =
       typeof Worker !== 'undefined' && typeof createImageBitmap === 'function';
 
@@ -117,7 +138,6 @@ export class PinchHybridEngine {
         onProgress?.('');
         return { runner: 'Worker', delegate: res };
       } catch {
-        // Gracefully fall back to main thread if sandbox/browser blocks WASM inside Worker
         if (this.worker) {
           this.worker.terminate();
           this.worker = null;
@@ -125,7 +145,6 @@ export class PinchHybridEngine {
       }
     }
 
-    // 2. Fallback: Main-thread single-hand FP16 model with ROI cropping + 60 FPS optical flow
     onProgress?.('جارٍ التحميل في الوضع المتوافق مع المتصفح...');
     const localUrl = `${window.location.origin}${LOCAL_WASM_DIR}`;
     const createMain = async (baseUrl: string, delegate: 'GPU' | 'CPU') => {
@@ -254,18 +273,21 @@ export class PinchHybridEngine {
 
   public resetTracking(): void {
     this.flow.reset();
+    this.aiHasLock = false;
+    this.aiFilterInit = false;
+    this.aiDx.fill(0);
+    this.aiDy.fill(0);
     this.activeRoi = null;
+    this.currentCropCoveragePct = 100;
     this.consecutiveMisses = 0;
     this.needsHardSnap = true;
     this.state.active = false;
     this.state.source = 'none';
     this.state.roi = null;
     this.aiBusy = false;
+    this.lastVideoTime = -1;
   }
 
-  /**
-   * Lets user manually place Thumb or Index lock point directly in Flow-Only mode (0% AI CPU!).
-   */
   public setManualPoints(thumb: { x: number; y: number }, index: { x: number; y: number }): void {
     const midX = (thumb.x + index.x) * 0.5;
     const midY = (thumb.y + index.y) * 0.5;
@@ -285,6 +307,34 @@ export class PinchHybridEngine {
     this.state.source = 'manual';
   }
 
+  private drawOrientedFrame(
+    video: HTMLVideoElement,
+    mirror: boolean,
+    rotation: CameraRotation
+  ): void {
+    const ctx = this.orientedCtx;
+    if (!ctx) return;
+
+    const vw = video.videoWidth || 320;
+    const vh = video.videoHeight || 240;
+    const rotated = rotation === 90 || rotation === 270;
+    const targetW = rotated ? vh : vw;
+    const targetH = rotated ? vw : vh;
+
+    if (this.orientedCanvas.width !== targetW || this.orientedCanvas.height !== targetH) {
+      this.orientedCanvas.width = targetW;
+      this.orientedCanvas.height = targetH;
+    }
+
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.translate(targetW * 0.5, targetH * 0.5);
+    if (mirror) ctx.scale(-1, 1);
+    if (rotation !== 0) ctx.rotate((rotation * Math.PI) / 180);
+    ctx.drawImage(video, -vw * 0.5, -vh * 0.5, vw, vh);
+    ctx.restore();
+  }
+
   private handleAiResult(
     found: boolean,
     coords: Float32Array | null,
@@ -299,25 +349,35 @@ export class PinchHybridEngine {
     if (found && coords && coords.length === 8) {
       this.consecutiveMisses = 0;
       this.lastConfidence = score;
-      const pts = [
-        { x: coords[0], y: coords[1] },
-        { x: coords[2], y: coords[3] },
-        { x: coords[4], y: coords[5] },
-        { x: coords[6], y: coords[7] },
-      ];
-      // Hard snap if tracking was lost/fresh, smooth drift correction when optical flow was healthy
-      const blend = this.needsHardSnap || !this.flowHealthy ? 1.0 : 0.72;
-      this.flow.applyAnchor(pts, blend);
+      for (let i = 0; i < 4; i++) {
+        this.aiRawX[i] = coords[i * 2];
+        this.aiRawY[i] = coords[i * 2 + 1];
+      }
+      this.aiHasLock = true;
+
+      if (this.lastMode === 'hybrid') {
+        const pts = [
+          { x: coords[0], y: coords[1] },
+          { x: coords[2], y: coords[3] },
+          { x: coords[4], y: coords[5] },
+          { x: coords[6], y: coords[7] },
+        ];
+        const blend = this.needsHardSnap || !this.flowHealthy ? 1.0 : 0.72;
+        this.flow.applyAnchor(pts, blend);
+      }
+
       this.needsHardSnap = false;
       this.lastSource = 'ai';
     } else {
       this.consecutiveMisses++;
       if (this.consecutiveMisses >= 2) {
-        // Widen back to full frame so next AI pass finds hand anywhere
+        // Widen back to full frame so next AI pass finds hand anywhere immediately
         this.activeRoi = null;
         this.currentCropCoveragePct = 100;
       }
-      if (this.consecutiveMisses >= 4) {
+      if (this.consecutiveMisses >= 3) {
+        this.aiHasLock = false;
+        this.aiFilterInit = false;
         this.state.active = false;
         this.flow.initialized = false;
         this.needsHardSnap = true;
@@ -326,27 +386,59 @@ export class PinchHybridEngine {
     }
   }
 
-  private computeDynamicRoi(useCrop: boolean): RoiBox {
-    if (!useCrop || !this.flow.initialized || this.consecutiveMisses >= 2) {
+  private applyPureAiSmoothing(dtSec: number, smoothing: number): void {
+    const safeDt = Math.max(0.008, Math.min(0.05, dtSec));
+    const minCutoff = 2.0 + (1 - smoothing) * 8.0;
+    const beta = 0.14 + (1 - smoothing) * 0.25;
+
+    for (let i = 0; i < 4; i++) {
+      const tx = this.aiRawX[i];
+      const ty = this.aiRawY[i];
+      if (!this.aiFilterInit) {
+        this.aiOutX[i] = tx;
+        this.aiOutY[i] = ty;
+        this.aiDx[i] = 0;
+        this.aiDy[i] = 0;
+      } else {
+        const dx = (tx - this.aiOutX[i]) / safeDt;
+        const dy = (ty - this.aiOutY[i]) / safeDt;
+        const dAlpha = 1 / (1 + 1 / (TWO_PI * 1.4 * safeDt));
+        this.aiDx[i] += dAlpha * (dx - this.aiDx[i]);
+        this.aiDy[i] += dAlpha * (dy - this.aiDy[i]);
+        const cutoff = minCutoff + beta * Math.hypot(this.aiDx[i], this.aiDy[i]);
+        const alpha = 1 / (1 + 1 / (TWO_PI * cutoff * safeDt));
+        this.aiOutX[i] += alpha * (tx - this.aiOutX[i]);
+        this.aiOutY[i] += alpha * (ty - this.aiOutY[i]);
+      }
+    }
+    this.aiFilterInit = true;
+  }
+
+  private computeDynamicRoi(useCrop: boolean, mode: TrackingMode): RoiBox {
+    const locked = mode === 'ai_only' ? this.aiHasLock : this.flow.initialized;
+    if (!useCrop || !locked || this.consecutiveMisses >= 2) {
       this.currentCropCoveragePct = 100;
       return { x: 0, y: 0, w: 1, h: 1 };
     }
+
+    const xs = mode === 'ai_only' ? this.aiOutX : this.flow.outX;
+    const ys = mode === 'ai_only' ? this.aiOutY : this.flow.outY;
 
     let minX = 1;
     let maxX = 0;
     let minY = 1;
     let maxY = 0;
     for (let i = 0; i < 4; i++) {
-      const px = this.flow.outX[i];
-      const py = this.flow.outY[i];
-      if (px < minX) minX = px;
-      if (px > maxX) maxX = px;
-      if (py < minY) minY = py;
-      if (py > maxY) maxY = py;
+      if (xs[i] < minX) minX = xs[i];
+      if (xs[i] > maxX) maxX = xs[i];
+      if (ys[i] < minY) minY = ys[i];
+      if (ys[i] > maxY) maxY = ys[i];
     }
 
-    const span = Math.max(maxX - minX, maxY - minY, 0.14);
-    const boxSize = Math.max(0.32, Math.min(0.88, span * 2.55));
+    const span = Math.max(maxX - minX, maxY - minY, 0.16);
+    const padFactor = mode === 'ai_only' ? 2.8 : 2.55;
+    const minBox = mode === 'ai_only' ? 0.42 : 0.32;
+    const boxSize = Math.max(minBox, Math.min(0.92, span * padFactor));
     const cx = (minX + maxX) * 0.5;
     const cy = (minY + maxY) * 0.5;
     const rx = Math.max(0, Math.min(1 - boxSize, cx - boxSize * 0.5));
@@ -355,10 +447,6 @@ export class PinchHybridEngine {
     return { x: rx, y: ry, w: boxSize, h: boxSize };
   }
 
-  /**
-   * Main 60 FPS loop tick.
-   * Optical flow executes EVERY frame (<0.4 ms) while neural AI syncs asynchronously.
-   */
   public tick(
     video: HTMLVideoElement,
     nowMs: number,
@@ -366,8 +454,8 @@ export class PinchHybridEngine {
     settings: PinchSettings
   ): PinchState {
     if (video.readyState < 2) return this.state;
+    this.lastMode = settings.trackingMode;
 
-    // Update AI FPS readout every 500 ms
     if (nowMs - this.aiTimerStart >= 500) {
       this.aiFps = Math.round(
         (this.aiCountWindow * 1000) / (nowMs - this.aiTimerStart)
@@ -376,13 +464,63 @@ export class PinchHybridEngine {
       this.aiTimerStart = nowMs;
     }
 
-    // --- 1. Ultra-Fast 60 FPS Pyramidal Optical Flow (Thumb + Index ONLY) ---
     const videoMoved = video.currentTime !== this.lastVideoTime;
-    if (videoMoved && this.flowCtx) {
+    if (videoMoved) {
       this.lastVideoTime = video.currentTime;
-      this.flowCtx.drawImage(video, 0, 0, FLOW_W, FLOW_H);
+      this.drawOrientedFrame(video, settings.mirror, settings.rotation);
+    }
+
+    // --- PURE AI MODE (zero optical flow, zero drift!) ---
+    if (settings.trackingMode === 'ai_only') {
+      this.lastFlowMs = 0;
+      if (this.ready && !this.aiBusy && videoMoved) {
+        const roi = this.computeDynamicRoi(settings.useRoiCrop, 'ai_only');
+        this.activeRoi = roi;
+        this.dispatchNeuralCrop(nowMs, roi);
+      }
+
+      if (this.aiHasLock) {
+        this.applyPureAiSmoothing(dtSec, settings.smoothing);
+        const s = this.state;
+        s.active = true;
+        s.source = 'ai';
+        s.thumbTip.x = this.aiOutX[0];
+        s.thumbTip.y = this.aiOutY[0];
+        s.indexTip.x = this.aiOutX[1];
+        s.indexTip.y = this.aiOutY[1];
+        s.thumbBase.x = this.aiOutX[2];
+        s.thumbBase.y = this.aiOutY[2];
+        s.indexBase.x = this.aiOutX[3];
+        s.indexBase.y = this.aiOutY[3];
+
+        const baseSpan = Math.max(
+          0.045,
+          Math.hypot(s.thumbBase.x - s.indexBase.x, s.thumbBase.y - s.indexBase.y)
+        );
+        const tipDist = Math.hypot(
+          s.thumbTip.x - s.indexTip.x,
+          s.thumbTip.y - s.indexTip.y
+        );
+        s.pinchDistance = tipDist / (baseSpan * 1.45);
+        s.isPinching = s.pinchDistance < settings.pinchThreshold;
+        s.confidence = this.lastConfidence;
+        s.flowHealthy = true;
+        s.fbErrorPx = 0;
+        s.roi = this.activeRoi;
+      } else {
+        this.state.active = false;
+        this.state.source = 'none';
+        this.state.roi = this.activeRoi;
+      }
+      return this.state;
+    }
+
+    // --- HYBRID or FLOW_ONLY MODE ---
+    if (videoMoved && this.flowCtx) {
+      this.flowCtx.drawImage(this.orientedCanvas, 0, 0, FLOW_W, FLOW_H);
       const img = this.flowCtx.getImageData(0, 0, FLOW_W, FLOW_H);
-      this.flow.ingestFrame(img.data, true);
+      // Already oriented, so mirror = false
+      this.flow.ingestFrame(img.data, false);
 
       if (this.flow.initialized) {
         const flowRes = this.flow.step(dtSec, settings.smoothing);
@@ -398,23 +536,20 @@ export class PinchHybridEngine {
       }
     }
 
-    // --- 2. Async ROI-Cropped Neural Anchor Refresh (Only in Hybrid Mode!) ---
     if (settings.trackingMode === 'hybrid' && this.ready && !this.aiBusy) {
       const baseCooldown = SYNC_CADENCES[settings.cadence].cooldownMs;
-      // Trigger sooner if optical flow quality dips or no hand locked yet
       const cooldown =
         !this.flow.initialized || !this.flowHealthy
           ? Math.min(35, baseCooldown)
           : baseCooldown;
 
       if (videoMoved && nowMs - this.lastAiFinishMs >= cooldown) {
-        const roi = this.computeDynamicRoi(settings.useRoiCrop);
+        const roi = this.computeDynamicRoi(settings.useRoiCrop, 'hybrid');
         this.activeRoi = roi;
-        this.dispatchNeuralCrop(video, nowMs, roi);
+        this.dispatchNeuralCrop(nowMs, roi);
       }
     }
 
-    // --- 3. Populate Public PinchState (zero heap allocation!) ---
     if (this.flow.initialized) {
       const s = this.state;
       s.active = true;
@@ -428,7 +563,6 @@ export class PinchHybridEngine {
       s.indexBase.x = this.flow.outX[3];
       s.indexBase.y = this.flow.outY[3];
 
-      // Scale-invariant pinch ratio normalized to thumbBase–indexBase span
       const baseSpan = Math.max(
         0.045,
         Math.hypot(s.thumbBase.x - s.indexBase.x, s.thumbBase.y - s.indexBase.y)
@@ -452,23 +586,28 @@ export class PinchHybridEngine {
     return this.state;
   }
 
-  private dispatchNeuralCrop(
-    video: HTMLVideoElement,
-    nowMs: number,
-    roi: RoiBox
-  ): void {
+  private dispatchNeuralCrop(nowMs: number, roi: RoiBox): void {
     const cropCtx = this.cropCtx;
     if (!cropCtx) return;
 
-    const vw = video.videoWidth || 320;
-    const vh = video.videoHeight || 240;
-    // Unmirror roi.x when cropping from the raw unmirrored video frame
-    const srcX = (1 - (roi.x + roi.w)) * vw;
-    const srcY = roi.y * vh;
-    const srcW = roi.w * vw;
-    const srcH = roi.h * vh;
+    const sw = this.orientedCanvas.width || 320;
+    const sh = this.orientedCanvas.height || 240;
+    const srcX = roi.x * sw;
+    const srcY = roi.y * sh;
+    const srcW = roi.w * sw;
+    const srcH = roi.h * sh;
 
-    cropCtx.drawImage(video, srcX, srcY, srcW, srcH, 0, 0, CROP_SIZE, CROP_SIZE);
+    cropCtx.drawImage(
+      this.orientedCanvas,
+      srcX,
+      srcY,
+      srcW,
+      srcH,
+      0,
+      0,
+      CROP_SIZE,
+      CROP_SIZE
+    );
 
     if (this.runnerMode === 'Worker' && this.worker) {
       this.aiBusy = true;
@@ -488,6 +627,7 @@ export class PinchHybridEngine {
               roiY: roi.y,
               roiW: roi.w,
               roiH: roi.h,
+              unmirror: false, // already oriented in orientedCanvas
             },
             [bitmap]
           );
@@ -508,7 +648,7 @@ export class PinchHybridEngine {
           const coords = new Float32Array(8);
           for (let i = 0; i < 4; i++) {
             const lm = lms[PRUNED_INDICES[i]];
-            coords[i * 2] = Math.max(0, Math.min(1, roi.x + (1 - lm.x) * roi.w));
+            coords[i * 2] = Math.max(0, Math.min(1, roi.x + lm.x * roi.w));
             coords[i * 2 + 1] = Math.max(0, Math.min(1, roi.y + lm.y * roi.h));
           }
           const score = res.handedness?.[0]?.[0]?.score ?? 0.9;

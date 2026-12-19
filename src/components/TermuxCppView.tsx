@@ -33,7 +33,7 @@ export const TermuxCppView: React.FC = () => {
   const cleanSlug = repoSlug.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/i, '') || 'new22000111-ux/microhand-traking';
   const cleanBranch = branch.trim() || 'main';
   const curlCmd = `curl -fsSL https://raw.githubusercontent.com/${cleanSlug}/${cleanBranch}/native-cpp/install-termux.sh | MICROHAND_REPO=https://github.com/${cleanSlug}.git bash`;
-  const camCmd = `pkg install -y ffmpeg && ffmpeg -loglevel error -fflags nobuffer -flags low_delay -i http://127.0.0.1:8080/video -vf "scale=240:180,hflip,format=gray" -f rawvideo - | ~/microhand-pinch/native-cpp/build/microhand_pinch --stdin-gray 240 180 --web 8090`;
+  const camCmd = `pkg install -y ffmpeg && ffmpeg -loglevel error -fflags nobuffer -flags low_delay -probesize 32768 -analyzeduration 0 -i http://127.0.0.1:8080/video -vf "scale=240:180,format=rgb24" -f rawvideo - | ~/microhand-pinch/native-cpp/build/microhand_pinch --stdin-rgb 240 180 --web 8090`;
 
   const copyText = async (id: string, text: string) => {
     try {

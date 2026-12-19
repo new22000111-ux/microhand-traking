@@ -4,9 +4,12 @@ import {
   CameraOff,
   Crosshair,
   Eraser,
+  FlipHorizontal2,
   Pause,
   Play,
   RotateCcw,
+  RotateCw,
+  SwitchCamera,
 } from 'lucide-react';
 import { PinchHybridEngine } from './engine/pinchHybridEngine';
 import {
@@ -71,7 +74,7 @@ const INITIAL_TELEMETRY: HybridTelemetry = {
 
 const SOURCE_LABELS: Record<PinchState['source'], string> = {
   none: 'بانتظار اليد',
-  ai: 'تصحيح AI',
+  ai: 'ذكاء اصطناعي خالص',
   flow: 'تدفق بصري 60fps',
   manual: 'قفل يدوي',
 };
@@ -168,10 +171,13 @@ export default function App() {
     async (
       overrideRes?: CameraResPreset,
       overrideDelegate?: DelegateChoice,
-      skipModelIfFlowOnly = false
+      overrideMode?: TrackingMode,
+      overrideFacing?: 'user' | 'environment'
     ) => {
       const targetRes = overrideRes ?? camRes;
       const targetDel = overrideDelegate ?? delegateChoice;
+      const targetMode = overrideMode ?? settings.trackingMode;
+      const targetFacing = overrideFacing ?? settings.facingMode;
       const spec = CAMERA_RES_PRESETS[targetRes];
       const engine = engineRef.current;
       if (!engine) return;
@@ -190,13 +196,13 @@ export default function App() {
           streamRef.current = null;
         }
 
-        setLoadingMsg('جارٍ فتح الكاميرا (دقة خفيفة لتقليل الرام)...');
+        setLoadingMsg('جارٍ فتح الكاميرا بالألوان الكاملة...');
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
-            facingMode: 'user',
+            facingMode: targetFacing,
             width: { ideal: spec.width, max: spec.width + 160 },
             height: { ideal: spec.height, max: spec.height + 120 },
-            frameRate: { ideal: 60, min: 30 },
+            frameRate: { ideal: 60, min: 24 },
           },
           audio: false,
         });
@@ -207,9 +213,9 @@ export default function App() {
         video.srcObject = stream;
         await video.play();
 
+        const needsAi = targetMode === 'ai_only' || targetMode === 'hybrid';
         const shouldLoadModel =
-          !skipModelIfFlowOnly &&
-          settings.trackingMode === 'hybrid' &&
+          needsAi &&
           (!engine.ready ||
             (overrideDelegate !== undefined &&
               overrideDelegate !== 'auto' &&
@@ -240,7 +246,7 @@ export default function App() {
         setLoading(false);
       }
     },
-    [camRes, delegateChoice, settings.minConfidence, settings.trackingMode, stopCamera]
+    [camRes, delegateChoice, settings.facingMode, settings.minConfidence, settings.trackingMode, stopCamera]
   );
 
   useEffect(() => {
@@ -341,13 +347,22 @@ export default function App() {
           const ch = canvas.height;
 
           if (!cfg.hideVideo) {
+            const vw = video.videoWidth || cw;
+            const vh = video.videoHeight || ch;
+            const rot = cfg.settings.rotation;
+            const rotated = rot === 90 || rot === 270;
+            const srcW = rotated ? vh : vw;
+            const srcH = rotated ? vw : vh;
+            const drawScaleX = cw / srcW;
+            const drawScaleY = ch / srcH;
+
             ctx.save();
-            ctx.translate(cw, 0);
-            ctx.scale(-1, 1);
-            ctx.drawImage(video, 0, 0, cw, ch);
+            ctx.translate(cw * 0.5, ch * 0.5);
+            if (cfg.settings.mirror) ctx.scale(-1, 1);
+            ctx.scale(drawScaleX, drawScaleY);
+            if (rot !== 0) ctx.rotate((rot * Math.PI) / 180);
+            ctx.drawImage(video, -vw * 0.5, -vh * 0.5, vw, vh);
             ctx.restore();
-            ctx.fillStyle = 'rgba(8, 11, 16, 0.24)';
-            ctx.fillRect(0, 0, cw, ch);
           } else {
             ctx.fillStyle = '#070A0F';
             ctx.fillRect(0, 0, cw, ch);
@@ -367,7 +382,7 @@ export default function App() {
           }
 
           // Optional ROI crop box showing exact cropped area sent to off-thread Worker
-          if (cfg.settings.showRoiBox && cfg.settings.trackingMode === 'hybrid' && state.roi && state.roi.w < 0.99) {
+          if (cfg.settings.showRoiBox && cfg.settings.trackingMode !== 'flow_only' && state.roi && state.roi.w < 0.99) {
             const rx = state.roi.x * cw;
             const ry = state.roi.y * ch;
             const rw = state.roi.w * cw;
@@ -538,9 +553,28 @@ export default function App() {
 
   const handleModeSwitch = (mode: TrackingMode) => {
     setSettings((s) => ({ ...s, trackingMode: mode }));
-    if (mode === 'hybrid' && cameraActive && !engineRef.current?.ready) {
-      void startCamera(camRes, delegateChoice, false);
+    if ((mode === 'ai_only' || mode === 'hybrid') && cameraActive && !engineRef.current?.ready) {
+      void startCamera(camRes, delegateChoice, mode);
+    } else {
+      engineRef.current?.resetTracking();
     }
+  };
+
+  const handleToggleFacing = () => {
+    const nextFacing = settings.facingMode === 'user' ? 'environment' : 'user';
+    const nextMirror = nextFacing === 'user';
+    setSettings((s) => ({ ...s, facingMode: nextFacing, mirror: nextMirror }));
+    if (cameraActive) {
+      void startCamera(camRes, delegateChoice, settings.trackingMode, nextFacing);
+    }
+  };
+
+  const handleRotate = () => {
+    setSettings((s) => ({
+      ...s,
+      rotation: (((s.rotation + 90) % 360) as 0 | 90 | 180 | 270),
+    }));
+    engineRef.current?.resetTracking();
   };
 
   const fpsOk = telemetry.renderFps >= 50;
@@ -688,8 +722,33 @@ export default function App() {
                     )}
                   </div>
 
-                  <div className="flex items-center gap-2">
-                    {cameraActive && (
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      onClick={() => setSettings((s) => ({ ...s, mirror: !s.mirror }))}
+                      className={`flex items-center gap-1 px-2.5 py-1.5 border transition-colors cursor-pointer whitespace-nowrap ${
+                        settings.mirror
+                          ? 'border-cyan-500/60 bg-cyan-500/15 text-cyan-200'
+                          : 'border-slate-800 bg-[#0D1219] text-slate-300 hover:border-slate-600'
+                      }`}
+                    >
+                      <FlipHorizontal2 className="w-3 h-3" />
+                      مرآة
+                    </button>
+                    <button
+                      onClick={handleRotate}
+                      className="flex items-center gap-1 px-2.5 py-1.5 border border-slate-800 bg-[#0D1219] text-slate-300 hover:border-slate-600 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <RotateCw className="w-3 h-3" />
+                      <span dir="ltr">{settings.rotation}°</span>
+                    </button>
+                    <button
+                      onClick={handleToggleFacing}
+                      className="flex items-center gap-1 px-2.5 py-1.5 border border-slate-800 bg-[#0D1219] text-slate-300 hover:border-slate-600 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      <SwitchCamera className="w-3 h-3" />
+                      {settings.facingMode === 'user' ? 'أمامية' : 'خلفية'}
+                    </button>
+                    {cameraActive && settings.trackingMode === 'flow_only' && (
                       <button
                         onClick={() => {
                           pendingThumbRef.current = null;
@@ -744,31 +803,25 @@ export default function App() {
                     <div className="absolute inset-0 flex flex-col items-center justify-center px-6 text-center gap-5 bg-[#090D14]">
                       <div className="max-w-md space-y-2.5">
                         <h1 className="text-xl md:text-2xl font-semibold text-slate-100">
-                          تتبع السبابة والإبهام بسرعة 60 فريم
+                          تتبع السبابة والإبهام بذكاء اصطناعي خالص
                         </h1>
                         <p className="text-xs md:text-sm text-slate-400 leading-relaxed">
-                          تم تخفيف النموذج بـ 4 تقنيات فعلية: يد واحدة فقط، تقليم 21 مفصلًا إلى
-                          4 نقاط فقط، قص ديناميكي ضيق حول اليد (ROI)، وتشغيل الذكاء في
-                          Web Worker منفصل مع تدفق بصري هرمي يعمل بسرعة 60 FPS دون أي تجميد.
+                          كاميرا مباشرة بالألوان الكاملة وبدون تأخير، مع تحكم فوري بالمرآة والتدوير.
+                          الوضع الافتراضي يعتمد على نموذج يد عصبي خالص (FP16 · يد واحدة · 4 نقاط فقط)
+                          لأعلى دقة بدون انجراف التدفق البصري.
                         </p>
                       </div>
 
                       <div className="flex flex-wrap items-center justify-center gap-3">
                         <button
-                          onClick={() => void startCamera(camRes, delegateChoice, false)}
+                          onClick={() => {
+                            setSettings((s) => ({ ...s, trackingMode: 'ai_only' }));
+                            void startCamera(camRes, delegateChoice, 'ai_only');
+                          }}
                           className="flex items-center gap-2 px-6 py-3 text-sm font-semibold bg-cyan-500 text-slate-950 hover:bg-cyan-400 transition-colors cursor-pointer"
                         >
                           <Camera className="w-4 h-4" />
-                          تشغيل التتبع الهجين (AI + 60fps)
-                        </button>
-                        <button
-                          onClick={() => {
-                            setSettings((s) => ({ ...s, trackingMode: 'flow_only' }));
-                            void startCamera(camRes, delegateChoice, true);
-                          }}
-                          className="flex items-center gap-2 px-4 py-3 text-xs font-semibold border border-slate-700 bg-[#0D1219] text-slate-200 hover:border-slate-500 transition-colors cursor-pointer"
-                        >
-                          تدفق بصري فقط (0% ذكاء اصطناعي)
+                          تشغيل الذكاء الاصطناعي الخالص
                         </button>
                       </div>
                     </div>
@@ -884,16 +937,26 @@ export default function App() {
                 {/* Tracking Mode */}
                 <div className="p-4 space-y-2.5">
                   <div className="text-xs font-semibold text-slate-200">نمط التشغيل</div>
-                  <div className="grid grid-cols-2 gap-1 p-1 bg-[#080B10] border border-slate-800">
+                  <div className="grid grid-cols-3 gap-1 p-1 bg-[#080B10] border border-slate-800">
                     <button
-                      onClick={() => handleModeSwitch('hybrid')}
+                      onClick={() => handleModeSwitch('ai_only')}
                       className={`py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
-                        settings.trackingMode === 'hybrid'
+                        settings.trackingMode === 'ai_only'
                           ? 'bg-cyan-500/20 text-cyan-300'
                           : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
-                      هجين ذكي
+                      AI خالص
+                    </button>
+                    <button
+                      onClick={() => handleModeSwitch('hybrid')}
+                      className={`py-1.5 text-[11px] font-medium transition-colors cursor-pointer ${
+                        settings.trackingMode === 'hybrid'
+                          ? 'bg-amber-500/20 text-amber-300'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      هجين
                     </button>
                     <button
                       onClick={() => handleModeSwitch('flow_only')}
@@ -903,7 +966,7 @@ export default function App() {
                           : 'text-slate-400 hover:text-slate-200'
                       }`}
                     >
-                      تدفق فقط (0% AI)
+                      تدفق فقط
                     </button>
                   </div>
                 </div>
@@ -946,7 +1009,7 @@ export default function App() {
                           onClick={() => {
                             setCamRes(key);
                             if (cameraActive) {
-                              void startCamera(key, delegateChoice, settings.trackingMode === 'flow_only');
+                              void startCamera(key, delegateChoice, settings.trackingMode);
                             }
                           }}
                           className={`py-1.5 text-[10px] font-mono transition-colors cursor-pointer ${
@@ -970,8 +1033,8 @@ export default function App() {
                           key={d}
                           onClick={() => {
                             setDelegateChoice(d);
-                            if (cameraActive && settings.trackingMode === 'hybrid') {
-                              void startCamera(camRes, d, false);
+                            if (cameraActive && settings.trackingMode !== 'flow_only') {
+                              void startCamera(camRes, d, settings.trackingMode);
                             }
                           }}
                           className={`py-1.5 text-[10px] font-mono transition-colors cursor-pointer ${
